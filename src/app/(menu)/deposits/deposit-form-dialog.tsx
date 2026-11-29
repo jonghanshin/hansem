@@ -353,8 +353,8 @@ export function DepositFormDialog({
                   value={values.입금액}
                   onChange={(e) => set("입금액", e.target.value)}
                   onBlur={formatAmountOnBlur}
-                  inputMode="numeric"
-                  placeholder="0"
+                  inputMode="text"
+                  placeholder="0 (음수는 -1,000처럼 입력)"
                   required
                   className={`${INPUT} text-right tabular-nums`}
                 />

@@ -452,7 +452,7 @@ export function normalizeDepositInput(
 
   const amount = toMoney(raw.입금액);
   if (amount === null) errors.push("금액을 입력하세요");
-  else if (amount === undefined || amount <= 0) errors.push("금액은 0보다 큰 숫자여야 합니다");
+  else if (amount === undefined) errors.push("금액은 숫자여야 합니다 (0원, 음수 가능)");
 
   const dateIso = toIsoDate(raw.날짜);
   if (dateIso === null) errors.push("날짜를 입력하세요");
