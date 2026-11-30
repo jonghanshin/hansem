@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 
 import { requireUser, resolveScope } from "@/lib/auth";
+import { fetchClosingTotals } from "@/lib/closing-amounts";
 import { isSuperAdmin } from "@/lib/data-scope";
 import type { Deposit } from "@/lib/deposits";
 import { MONEY_GROUP_NOTE, MONEY_GROUPS, summarizeSiteMoney, type MoneyGroupSummary } from "@/lib/site-money";
@@ -11,6 +12,10 @@ import { formatMoney, type Site } from "@/lib/sites";
 
 import { BALANCE_ROW_COUNT } from "./balance-config";
 import { BalanceRows } from "./balance-rows";
+import { ClosingUploadButton } from "./closing-upload-button";
+
+/** 출금을 마감금액 합계로 표시하는 항목 */
+const HANSEM_LABEL = "한샘";
 
 /** 대시보드에서 빼는 현장 (고객명 기준) */
 const EXCLUDED_CUSTOMERS = new Set(["나비아키테쳐", "나비아키텍쳐", "신종한"]);
@@ -34,8 +39,8 @@ async function DashboardLoader() {
   if (!isSuperAdmin(session)) redirect("/"); // 슈퍼관리자만 볼 수 있다 (주소를 직접 입력해도 막음)
   // 슈퍼관리자 전용 화면: 전체 데이터 (열외 계정 데이터는 열외가 아닌 사용자에게 빼고)
   const all = { ...(await resolveScope(session)), salesName: null, hidePrivateSites: false };
-  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all)]).then(
-    ([sites, deposits]) => ({ ok: true as const, sites, deposits }),
+  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all), fetchClosingTotals()]).then(
+    ([sites, deposits, closing]) => ({ ok: true as const, sites, deposits, closing }),
     (e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }),
   );
   if (!result.ok) {
@@ -57,10 +62,15 @@ async function DashboardLoader() {
     if (list) list.push(d);
     else byNumber.set(no, [d]);
   }
-  const rows = active.map((site) => ({
-    site,
-    groups: summarizeSiteMoney(site, byNumber.get(site.현장번호?.trim() ?? "") ?? []),
-  }));
+  const rows = active.map((site) => {
+    const no = site.현장번호?.trim() ?? "";
+    const groups = summarizeSiteMoney(site, byNumber.get(no) ?? []);
+    // 한샘 출금 = 마감금액 테이블의 현장번호별 합계 (마감금액입력으로 올린 값)
+    return {
+      site,
+      groups: groups.map((g) => (g.label === HANSEM_LABEL ? { ...g, paidOut: result.closing.get(no) ?? 0 } : g)),
+    };
+  });
   const total: MoneyGroupSummary[] = MONEY_GROUPS.map((g, i) => ({
     label: g.label,
     planned: rows.reduce((acc, r) => acc + (r.groups[i].planned ?? 0), 0),
@@ -114,7 +124,10 @@ function DashboardTable({
         <h1 className="text-lg font-semibold text-zinc-900">
           대시보드 <span className="ml-1 text-sm font-normal text-zinc-500">진행 중인 현장 {rows.length}건</span>
         </h1>
-        <p className="text-xs text-zinc-500">완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE}</p>
+        <p className="text-xs text-zinc-500">
+          완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE} · 한샘 출금 = 마감금액(금액) 합계
+        </p>
+        <ClosingUploadButton />
       </header>
 
       <div className="flex-1 overflow-auto bg-white lg:min-h-0">
