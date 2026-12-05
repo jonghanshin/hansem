@@ -6,6 +6,9 @@ import {
   cancelRdPublishAction,
   computeSettlementAction,
   getRdPublishAction,
+  listMonthSettlementAmountsAction,
+  publishManagerSettlementAction,
+  saveManagerSettlementAction,
   listRdPublishAction,
   publishRdAction,
   getSettlementConfirmAction,
@@ -17,6 +20,8 @@ import {
   updateRdPublishPeriodAction,
   type RdPublish,
   type AppliedRates,
+  type ManagerSettlement,
+  type MonthAmounts,
   type CarryIn,
   type SavedSettlement,
   type SettlementConfirm,
@@ -29,7 +34,9 @@ import { opinionKey } from "@/lib/settlement-opinions-shared";
 import type { SettlementCandidate, SettlementDeposit, SettlementExtraCost, SettlementLine } from "@/lib/settlement";
 import { UPLOAD_TABLE_KEYS, UPLOAD_TABLES, type UploadTable } from "@/lib/settlement-upload";
 import {
+  afterTaxAmount,
   DEDUCTION,
+  MANAGER_SETTLEMENT_NAME,
   extraCostDeduction,
   netOutflowParts,
   netProfit,
@@ -38,6 +45,7 @@ import {
   rowsSum,
   DEFAULT_WORKER_RATES,
   SETTLEMENT_TAX_RATE,
+  summarizeManagerSettlement,
   summarizeSettlement,
   workerShare,
   workerShareBreakdown,
@@ -45,10 +53,13 @@ import {
   type SettlementSummaryValues,
   type WorkerRates,
 } from "@/lib/settlement-calc";
-import { formatMoney, toMoney, withoutVat, withVat } from "@/lib/sites";
+import { formatMoney, toMoney, withoutVat, withVat, type ActionResult } from "@/lib/sites";
 
 import { OpinionThread } from "./opinion-thread";
 import { SettlementUploadDialog } from "./settlement-upload-dialog";
+
+/** 세후 정산금액 설명 (세율이 정해지기 전에는 세후 금액이 0) */
+const TAX_NOTE = `세후${SETTLEMENT_TAX_RATE === null ? ", 세율 미정" : ` · 세율 ${SETTLEMENT_TAX_RATE}%`}`;
 
 /** 상세 팝업 대상: 총입금액 또는 총출금액의 한 묶음 */
 type DetailGroup = "입금" | OutflowGroup;
@@ -175,7 +186,7 @@ function SettlementSummary({
   lines: SettlementLine[];
   ids: number[];
   carryIn: CarryIn | null;
-  /** 정산월 전달 그 영업사원의 추가시공비 (예전에 저장한 결과나 영업사원·정산월이 여럿이면 null) */
+  /** 그 영업사원의 추가시공비 전체 (예전에 저장한 결과나 영업사원·정산월이 여럿이면 null) */
   extraCost: SettlementExtraCostDeduction | null;
   rates: AppliedRates | null;
   /** RD가 보는 정산 화면: 저장·RD게시 버튼을 숨긴다 */
@@ -259,7 +270,7 @@ function SettlementSummary({
         <>
           {extraCost ? extraCostLabel(extraCost) : "추가시공비"}{" "}
           <span className="text-xs text-zinc-500">
-            {extraCost ? `${extraCost.내역.length}건 · 부가세제외` : single ? "예전 결과" : "영업사원·정산월 하나씩 선택 시 계산"}
+            {extraCost ? `${extraCost.내역.length}건` : single ? "예전 결과" : "영업사원·정산월 하나씩 선택 시 계산"}
           </span>
         </>
       ),
@@ -391,7 +402,7 @@ function SettlementSummary({
           {target >= 0 && (
             <div className="flex justify-between gap-6 font-semibold">
               <dt className="text-zinc-900">
-                정산금액 <span className="text-xs font-normal text-zinc-500">(세후{SETTLEMENT_TAX_RATE === null ? ", 세율 미정" : ` · 세율 ${SETTLEMENT_TAX_RATE}%`})</span>
+                정산금액 <span className="text-xs font-normal text-zinc-500">({TAX_NOTE})</span>
               </dt>
               <dd className="tabular-nums text-blue-700">{formatMoney(afterTax ?? 0)}</dd>
             </div>
@@ -401,23 +412,22 @@ function SettlementSummary({
       {showExtra && extraCost && (
         <div className="mt-3 space-y-1">
           <p className="text-xs text-zinc-600">
-            {extraCostLabel(extraCost)} 내역 · 합계 {formatMoney(extraCost.합계)}원(부가세포함) → 부가세제외{" "}
-            {formatMoney(extraCostDeduction(extraCost))}원 공제
+            {extraCostLabel(extraCost)} 내역 · 합계 {formatMoney(extraCostDeduction(extraCost))}원 공제 (시공비는 부가세 제외 금액)
           </p>
           <div className="overflow-x-auto rounded-md border border-zinc-200 bg-white">
             {extraCost.내역.length > 0 ? (
               <ExtraCostTable rows={extraCost.내역} total={extraCost.합계} />
             ) : (
               <p className="p-4 text-center text-sm text-zinc-500">
-                {Number(extraCost.기준월.slice(5, 7))}월에 시공시작한 추가시공비 내역이 없습니다.
+                추가시공비 내역이 없습니다.
               </p>
             )}
           </div>
         </div>
       )}
       <div className="mt-3 border-t border-zinc-200 pt-2 text-xs leading-relaxed text-zinc-600">
-        <p>이익금액 = 계약금(부가세제외) - 총출금액 합계</p>
-        <p>추가시공비 = 정산월 전달에 시공시작한 해당 영업사원의 모든 한샘추가시공비 합계 (부가세제외 금액으로 공제)</p>
+        <p>이익금액 = 총입금액(부가세제외) - 총출금액 합계 (계약금이 아닌 실제 입금된 총입금액으로 계산)</p>
+        <p>추가시공비 = 해당 영업사원의 한샘추가시공비 전체(월 구분 없음) 시공비 합계 (시공비는 부가세 제외 금액이라 그대로 공제)</p>
         <p>정산대상금액 = 이익금액 합계 - 공제금({formatMoney(DEDUCTION)}원) - 추가시공비 - 전달 누적이월금</p>
         <p>정산대상금액이 -이면 그 금액만큼 이월금액(= 이번 달 누적이월금), +이면 {readOnly ? "구간별 비율로 계산한 " : "아래 공식으로 계산한 "}정산금액(근로자 몫)을 표시하고 누적이월금은 0이 됩니다.</p>
         {/* 정산금액을 어떤 비율로 계산했는지 (RD 화면은 이 설명만, 비율 수정·공식·예시는 관리자 화면에만) */}
@@ -609,7 +619,7 @@ function SettlementConfirmBar({ 영업사원, 정산월, saved }: { 영업사원
   );
 }
 
-/** 현장별 계약금·총입금액·총출금액 표. netOfVat이면 정산결과(부가세 제외) 기준으로 보여준다 */
+/** 현장별 계약금·총입금액·총출금액 표. netOfVat이면 정산결과(부가세 제외, 이익금액은 총입금액 기준)로 보여준다 */
 function SettlementTable({
   lines,
   netOfVat = false,
@@ -620,7 +630,9 @@ function SettlementTable({
   onDetail: (line: SettlementLine, group: DetailGroup) => void;
 }) {
   const partsOf = netOfVat ? netOutflowParts : outflowParts;
-  const contractOf = (l: SettlementLine) => (netOfVat && l.계약금 !== null ? withoutVat(l.계약금) : l.계약금);
+  const contractOf = (l: SettlementLine) => l.계약금;
+  // 정산결과는 계약금 대신 총입금액(부가세제외)으로 이익금액을 계산한다
+  const incomeOf = (l: SettlementLine) => (netOfVat ? withoutVat(l.총입금액) : l.총입금액);
   // 정산결과의 합계는 표에 보이는 금액의 합이다
   const outflowTotal = (l: SettlementLine) => (netOfVat ? Object.values(partsOf(l)).reduce((a, b) => a + b, 0) : l.총출금액);
   const total = (pick: (l: SettlementLine) => number | null) => lines.reduce((acc, l) => acc + (pick(l) ?? 0), 0);
@@ -641,8 +653,8 @@ function SettlementTable({
         <thead className="bg-zinc-100 text-xs text-zinc-600">
           <tr>
             <th rowSpan={2} className={`${TH} text-left`}>현장</th>
-            <th rowSpan={2} className={`${TH} text-right`}>{netOfVat ? "계약금(부가세제외)" : "계약금"}</th>
-            {!netOfVat && <th rowSpan={2} className={`${TH} text-right`}>총입금액</th>}
+            {!netOfVat && <th rowSpan={2} className={`${TH} text-right`}>계약금</th>}
+            <th rowSpan={2} className={`${TH} text-right`}>{netOfVat ? "총입금액(부가세제외)" : "총입금액"}</th>
             <th colSpan={columns.length + 1} className={`${TH} border-l text-center`}>총출금액</th>
             {netOfVat && <th rowSpan={2} className={`${TH} border-l text-right`}>이익금액</th>}
           </tr>
@@ -662,13 +674,11 @@ function SettlementTable({
                   {[l.현장번호, l.영업사원, l.정산월].filter(Boolean).join(" · ")}
                 </span>
               </td>
-              <td className={`${TD} ${NUM}`}><Money value={contractOf(l)} /></td>
-              {!netOfVat && (
-                <td className={`${TD} ${NUM} text-emerald-700`}>
-                  {formatMoney(l.총입금액)}
-                  <DetailButton onClick={() => onDetail(l, "입금")} />
-                </td>
-              )}
+              {!netOfVat && <td className={`${TD} ${NUM}`}><Money value={contractOf(l)} /></td>}
+              <td className={`${TD} ${NUM} text-emerald-700`}>
+                {formatMoney(incomeOf(l))}
+                <DetailButton onClick={() => onDetail(l, "입금")} />
+              </td>
               <td className={`${TD} ${NUM} border-l border-l-zinc-200 text-red-600`}>{formatMoney(outflowTotal(l))}</td>
               {columns.map((c) => (
                 <td key={c.group} className={`${TD} ${NUM}`}>
@@ -683,8 +693,8 @@ function SettlementTable({
         <tfoot className="bg-zinc-100 font-semibold">
           <tr>
             <td className="px-3 py-2">합계</td>
-            <td className={`px-3 py-2 ${NUM}`}>{formatMoney(total(contractOf))}</td>
-            {!netOfVat && <td className={`px-3 py-2 ${NUM} text-emerald-700`}>{formatMoney(total((l) => l.총입금액))}</td>}
+            {!netOfVat && <td className={`px-3 py-2 ${NUM}`}>{formatMoney(total(contractOf))}</td>}
+            <td className={`px-3 py-2 ${NUM} text-emerald-700`}>{formatMoney(total(incomeOf))}</td>
             <td className={`border-l border-l-zinc-200 px-3 py-2 ${NUM} text-red-600`}>{formatMoney(total(outflowTotal))}</td>
             {columns.map((c) => (
               <td key={c.group} className={`px-3 py-2 ${NUM}`}>{formatMoney(total((l) => partsOf(l)[c.group]))}</td>
@@ -711,8 +721,19 @@ function SettlementResultSections({
 }) {
   const [detail, setDetail] = useState<{ line: SettlementLine; group: DetailGroup; netOfVat: boolean } | null>(null);
   const ids = result.lines.map((l) => l.id);
+  // 실장 정산: 저장 당시 RD별 정산금액과 실장 정산 합계 (본인 현장이 없으면 이것만 보여준다)
+  const managerSection = result.실장합계 ? (
+    <section aria-labelledby="manager-settlement" className="space-y-2">
+      <h2 id="manager-settlement" className="text-base font-semibold text-zinc-900">
+        실장 정산 <span className="ml-1 text-sm font-normal text-zinc-500">RD별 세전 정산금액 기준</span>
+      </h2>
+      <ManagerSettlementTable manager={result.실장합계} />
+    </section>
+  ) : null;
+  if (managerSection && result.lines.length === 0) return managerSection;
   return (
     <>
+      {managerSection}
       <section aria-labelledby="settlement-result" className="space-y-2">
         <h2 id="settlement-result" className="text-base font-semibold text-zinc-900">
           정산대상 <span className="ml-1 text-sm font-normal text-zinc-500">{result.lines.length}개 현장</span>
@@ -797,8 +818,38 @@ export function RdSettlementView({
           게시 기간 {시작일} ~ {종료일}
         </p>
       </header>
-      <SettlementResultSections result={result} readOnly fixedSummary={summary} rdRates={rates} />
-      <OpinionThread 영업사원={영업사원} 정산월={정산월} role="rd" />
+      {result.실장합계 ? (
+        <>
+          {/* 실장 정산: 다른 RD 정보와 정산의견 없이 본인 정산금액만 보여준다 */}
+          <section aria-labelledby="manager-own-amount" className="rounded-lg border border-zinc-200 bg-white p-4">
+            <h2 id="manager-own-amount" className="sr-only">
+              정산금액
+            </h2>
+            <dl className="space-y-1 text-sm">
+              <div className="flex justify-between gap-6">
+                <dt className="text-zinc-900">
+                  정산금액 <span className="text-xs font-normal text-zinc-500">(세전)</span>
+                </dt>
+                <dd className="tabular-nums text-blue-700">{formatMoney(result.실장합계.합계)}</dd>
+              </div>
+              <div className="flex justify-between gap-6 font-semibold">
+                <dt className="text-zinc-900">
+                  정산금액 <span className="text-xs font-normal text-zinc-500">({TAX_NOTE})</span>
+                </dt>
+                <dd className="tabular-nums text-blue-700">{formatMoney(afterTaxAmount(result.실장합계.합계))}</dd>
+              </div>
+            </dl>
+          </section>
+          {result.lines.length > 0 && (
+            <SettlementResultSections result={{ ...result, 실장합계: null }} readOnly fixedSummary={summary} rdRates={rates} />
+          )}
+        </>
+      ) : (
+        <>
+          <SettlementResultSections result={result} readOnly fixedSummary={summary} rdRates={rates} />
+          <OpinionThread 영업사원={영업사원} 정산월={정산월} role="rd" />
+        </>
+      )}
     </div>
   );
 }
@@ -825,7 +876,11 @@ export function SettlementView({ sites }: { sites: SettlementCandidate[] }) {
     refreshWaiting();
   }, [refreshWaiting]);
 
-  const salesOptions = useMemo(() => options(sites.map((s) => s.영업사원)).sort((a, b) => a.localeCompare(b, "ko")), [sites]);
+  // 정산월별 RD 정산금액을 보는 영업사원은 본인 미정산 현장이 없어도 고를 수 있게 한다
+  const salesOptions = useMemo(
+    () => options([...sites.map((s) => s.영업사원), MANAGER_SETTLEMENT_NAME]).sort((a, b) => a.localeCompare(b, "ko")),
+    [sites],
+  );
   const monthOptions = useMemo(() => monthOptionsOf(sites), [sites]);
   const rows = useMemo(
     () => sites.filter((s) => (!sales || s.영업사원?.trim() === sales) && (!month || s.정산월?.trim() === month)),
@@ -1008,6 +1063,8 @@ export function SettlementView({ sites }: { sites: SettlementCandidate[] }) {
         {rows.length === 0 && <p className="p-8 text-center text-sm text-zinc-500">조건에 맞는 미정산 현장이 없습니다.</p>}
       </section>
 
+      {sales === MANAGER_SETTLEMENT_NAME && month && <MonthSettlementAmounts key={month} month={month} />}
+
       {error && (
         <p role="alert" className="whitespace-pre-line rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
           {error}
@@ -1016,6 +1073,240 @@ export function SettlementView({ sites }: { sites: SettlementCandidate[] }) {
 
       {result && <SettlementResultSections result={result} />}
     </div>
+  );
+}
+
+/** 실장 정산 표: RD별 세전 정산금액, 다른 RD 합계의 1/6, 본인 정산금액, 실장 정산 합계 */
+function ManagerSettlementTable({
+  manager,
+  ownCell,
+  ownNote,
+}: {
+  manager: ManagerSettlement;
+  /** 관리자 화면: 본인 정산금액 입력칸 (없으면 금액만 보여준다) */
+  ownCell?: React.ReactNode;
+  ownNote?: React.ReactNode;
+}) {
+  return (
+    <div className="overflow-x-auto rounded-lg border border-zinc-200 bg-white">
+      <table className="min-w-full text-sm">
+        <thead className="bg-zinc-100 text-xs text-zinc-600">
+          <tr>
+            <th className={`${TH} text-left`}>영업사원</th>
+            <th className={`${TH} text-right`}>정산금액 (세전)</th>
+            <th className={`${TH} text-left`}>비고</th>
+          </tr>
+        </thead>
+        <tbody>
+          {manager.내역.map((r) => (
+            <tr key={r.영업사원} className="hover:bg-zinc-50">
+              <td className={TD}>{r.영업사원}</td>
+              <td className={`${TD} ${NUM}`}>{r.세전정산금 === null ? "-" : <Money value={r.세전정산금} />}</td>
+              <td className={`${TD} text-xs text-zinc-500`}>
+                {!r.저장됨
+                  ? "정산결과 미저장"
+                  : r.이월금 > 0
+                    ? `이월금 ${formatMoney(r.이월금)}`
+                    : r.세전정산금 === null
+                      ? "예전 기록이라 세전 금액 없음"
+                      : ""}
+              </td>
+            </tr>
+          ))}
+          {manager.내역.length === 0 && (
+            <tr>
+              <td colSpan={3} className="p-6 text-center text-sm text-zinc-500">
+                다른 RD가 없습니다.
+              </td>
+            </tr>
+          )}
+        </tbody>
+        <tfoot>
+          <tr className="border-t-2 border-zinc-300 bg-zinc-50 font-semibold">
+            <td className={TD}>다른 RD 정산금액 합계</td>
+            <td className={`${TD} ${NUM}`}><Money value={manager.다른RD합계} /></td>
+            <td className={`${TD} text-xs font-normal text-zinc-500`}>{MANAGER_SETTLEMENT_NAME} 제외</td>
+          </tr>
+          <tr>
+            <td className={TD}>└ 1/{manager.비율분모}</td>
+            <td className={`${TD} ${NUM}`}><Money value={manager.가산금} /></td>
+            <td className={`${TD} text-xs text-zinc-500`}>원 단위 반올림</td>
+          </tr>
+          <tr>
+            <td className={TD}>{MANAGER_SETTLEMENT_NAME} 본인 정산금액</td>
+            <td className={`${TD} ${NUM}`}>{ownCell ?? <Money value={manager.본인정산금} />}</td>
+            <td className={`${TD} text-xs text-zinc-500`}>{ownNote}</td>
+          </tr>
+          <tr className="bg-blue-50 font-semibold text-blue-900">
+            <td className={TD}>{MANAGER_SETTLEMENT_NAME} 실장 정산 합계 (세전)</td>
+            <td className={`${TD} ${NUM}`}><Money value={manager.합계} /></td>
+            <td className={`${TD} text-xs font-normal`}>본인 정산금액 + 다른 RD 합계의 1/{manager.비율분모}</td>
+          </tr>
+          <tr className="bg-blue-50 font-semibold text-blue-900">
+            <td className={TD}>{MANAGER_SETTLEMENT_NAME} 실장 정산금액 ({TAX_NOTE})</td>
+            <td className={`${TD} ${NUM}`}><Money value={afterTaxAmount(manager.합계)} /></td>
+            <td className={`${TD} text-xs font-normal`}>정산정보 정산금에 저장 · 급여명세서 성과급</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * 관리자 화면: 실장과 정산월을 고르면 그 달 모든 RD의 세전 정산금액(저장한 정산결과 기준, 0 이하·이월금이면 0)으로
+ * 실장 정산(본인 정산금액 + 다른 RD 합계의 1/6)을 계산하고, 다른 RD처럼 저장·RD게시·확정한다
+ */
+function MonthSettlementAmounts({ month }: { month: string }) {
+  const [data, setData] = useState<MonthAmounts | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [published, setPublished] = useState<RdPublish | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    listMonthSettlementAmountsAction(month).then((res) => {
+      if (cancelled) return;
+      if (res.ok) setData(res.data);
+      else setLoadError(res.error);
+    });
+    getRdPublishAction(MANAGER_SETTLEMENT_NAME, month).then((res) => {
+      if (!cancelled && res.ok) setPublished(res.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [month]);
+
+  // 본인 정산금액은 직접 입력할 수 있다 (비우면 저장한 금액)
+  const [ownInput, setOwnInput] = useState<string | null>(null);
+  const typedOwn = ownInput === null ? null : (toMoney(ownInput) ?? null);
+  const baseOwn = data?.본인정산금 ?? 0;
+  const own = typedOwn ?? baseOwn;
+  const manager = data ? summarizeManagerSettlement(own, data.others) : null;
+
+  const [saved, setSaved] = useState<SavedSettlement | null>(null);
+  // 이 화면에서 저장한 실장 정산 (저장 후 금액을 바꿨는지 비교용)
+  const [savedNow, setSavedNow] = useState<Pick<ManagerSettlement, "합계" | "본인정산금"> | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+  // 저장한 실장 정산과 지금 계산이 같으면 저장된 상태로 본다 (금액을 바꾸면 다시 저장해야 게시할 수 있다)
+  const savedManager = savedNow ?? data?.saved ?? null;
+  const upToDate = !!manager && !!savedManager && savedManager.합계 === manager.합계 && savedManager.본인정산금 === manager.본인정산금;
+  const canOpenPublish = upToDate || !!published;
+
+  function save() {
+    setError(null);
+    startTransition(async () => {
+      const res = await saveManagerSettlementAction(month, own);
+      if (!res.ok) return setError(res.error);
+      setSaved(res.data);
+      setSavedNow({ 합계: res.data.세전정산금, 본인정산금: own });
+    });
+  }
+
+  return (
+    <section aria-labelledby="month-amounts" className="space-y-2">
+      <h2 id="month-amounts" className="text-base font-semibold text-zinc-900">
+        {MANAGER_SETTLEMENT_NAME} 실장 정산{" "}
+        <span className="ml-1 text-sm font-normal text-zinc-500">
+          {data ? `${data.저장월} · RD별 세전 정산금액 · 저장한 정산결과 기준` : `${month} · 세전`}
+        </span>
+      </h2>
+      {loadError ? (
+        <p role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{loadError}</p>
+      ) : !data || !manager ? (
+        <p className="text-sm text-zinc-500">불러오는 중…</p>
+      ) : (
+        <>
+          <ManagerSettlementTable
+            manager={manager}
+            ownCell={
+              <input
+                type="text"
+                inputMode="numeric"
+                value={ownInput ?? formatMoney(baseOwn)}
+                onChange={(e) => setOwnInput(e.target.value)}
+                onBlur={() => typedOwn !== null && setOwnInput(formatMoney(typedOwn))}
+                aria-label={`${MANAGER_SETTLEMENT_NAME} 본인 정산금액`}
+                className="w-36 rounded border border-zinc-300 px-2 py-1 text-right tabular-nums focus:border-blue-500 focus:outline-none"
+              />
+            }
+            ownNote={
+              ownInput !== null && typedOwn === null ? (
+                <span className="text-red-600">숫자로 입력하세요 (저장 금액으로 계산 중)</span>
+              ) : ownInput !== null && typedOwn !== baseOwn ? (
+                <>
+                  직접 입력 ({data.saved ? "저장한" : "정산결과"} 금액 {formatMoney(baseOwn)}){" "}
+                  <button type="button" onClick={() => setOwnInput(null)} className="text-blue-600 hover:underline">
+                    되돌리기
+                  </button>
+                </>
+              ) : data.saved ? (
+                "저장한 실장 정산의 금액 · 직접 입력할 수 있습니다"
+              ) : (
+                "직접 입력할 수 있습니다"
+              )
+            }
+          />
+          <div className="rounded-lg border border-zinc-200 bg-white p-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600">
+              <button
+                type="button"
+                onClick={save}
+                disabled={pending || (ownInput !== null && typedOwn === null)}
+                className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-zinc-300"
+              >
+                {pending ? "저장 중…" : "정산결과 저장"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPublishOpen(true)}
+                disabled={!canOpenPublish}
+                title={
+                  canOpenPublish
+                    ? "이 정산결과를 실장에게 보여줄 기간을 정합니다"
+                    : "정산결과 저장을 먼저 눌러야 게시할 수 있습니다 (금액을 바꿨으면 다시 저장)"
+                }
+                className="rounded-md border border-blue-600 bg-white px-3 py-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:border-zinc-300 disabled:text-zinc-400"
+              >
+                RD게시
+              </button>
+              {upToDate ? (
+                <span className="text-emerald-700">저장됨 · 실장 정산 합계 {formatMoney(manager.합계)}원 (세전)</span>
+              ) : savedManager ? (
+                <span className="text-amber-700">저장한 금액과 다릅니다. 정산결과 저장을 다시 누르세요.</span>
+              ) : (
+                <span>정산결과 저장 후 RD게시·확정할 수 있습니다.</span>
+              )}
+              {published && (
+                <span className="text-blue-700">
+                  RD게시 {publishStatus(published)} · {published.시작일} ~ {published.종료일}
+                </span>
+              )}
+            </div>
+            {error && (
+              <p role="alert" className="mt-2 whitespace-pre-line rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+                {error}
+              </p>
+            )}
+            {publishOpen && (
+              <RdPublishDialog
+                영업사원={MANAGER_SETTLEMENT_NAME}
+                정산월={month}
+                ids={[]}
+                publishAction={(from, to) => publishManagerSettlementAction(month, from, to)}
+                canPublish={upToDate}
+                current={published}
+                onChange={setPublished}
+                onClose={() => setPublishOpen(false)}
+              />
+            )}
+            {/* 정산 확정: 확정한 정산금은 다음 달 급여명세서의 성과급이 된다 */}
+            <SettlementConfirmBar 영업사원={MANAGER_SETTLEMENT_NAME} 정산월={month} saved={saved} />
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
@@ -1125,6 +1416,7 @@ function RdPublishDialog({
   영업사원,
   정산월,
   ids,
+  publishAction,
   canPublish,
   current,
   onChange,
@@ -1133,6 +1425,8 @@ function RdPublishDialog({
   영업사원: string;
   정산월: string;
   ids: number[];
+  /** 게시 동작을 바꾼다 (실장 정산은 선택한 현장 대신 저장한 실장 정산을 게시) */
+  publishAction?: (from: string, to: string) => Promise<ActionResult<RdPublish>>;
   canPublish: boolean;
   current: RdPublish | null;
   onChange: (p: RdPublish | null) => void;
@@ -1159,7 +1453,7 @@ function RdPublishDialog({
   function submit() {
     const invalid = periodError(from, to);
     if (invalid) return setError(invalid);
-    if (canPublish) run(() => publishRdAction(ids, from, to), `${영업사원}님에게 ${정산월} 정산결과를 ${from} ~ ${to} 동안 보여줍니다`);
+    if (canPublish) run(() => (publishAction ? publishAction(from, to) : publishRdAction(ids, from, to)), `${영업사원}님에게 ${정산월} 정산결과를 ${from} ~ ${to} 동안 보여줍니다`);
     else if (current) run(() => updateRdPublishPeriodAction(current.id, from, to), `게시 기간을 ${from} ~ ${to}로 변경했습니다`);
   }
 
@@ -1615,7 +1909,7 @@ function DetailButton({ onClick }: { onClick: () => void }) {
 
 function hasOutflowDetail(line: SettlementLine, group: OutflowGroup) {
   return group === "한샘"
-    ? line.한샘.주문.length > 0 || (line.한샘.추가시공비 ?? 0) !== 0
+    ? line.한샘.주문.length > 0 || (line.한샘.추가시공비 ?? 0) !== 0 || (line.한샘.추가시공비내역?.length ?? 0) > 0
     : outflowRows(line, group).length > 0;
 }
 
@@ -1671,9 +1965,12 @@ function DepositDetailDialog({
           {group === "한샘" ? (
             <>
               <p className="px-3 py-2 text-xs text-zinc-500 tabular-nums">
-                공급가(HS) {formatMoney(line.한샘["공급가(HS)"])} · 공급가(S1) {formatMoney(line.한샘["공급가(S1)"])}
+                {netOfVat
+                  ? `공급가(HS) ${formatMoney(line.한샘["공급가(HS)"])} · 공급가(S1) ${formatMoney(line.한샘["공급가(S1)"])}`
+                  : `공급가(HS)(부가세포함) ${formatMoney(line.한샘.주문.reduce((acc, o) => acc + withVat(o["공급가(HS)"] ?? 0), 0))} · 공급가(S1)(부가세포함) ${formatMoney(line.한샘.주문.reduce((acc, o) => acc + withVat(o["공급가(S1)"] ?? 0), 0))}`}
               </p>
               <HansemOrders hansem={line.한샘} netOfVat={netOfVat} />
+              <HansemExtraCosts rows={line.한샘.추가시공비내역 ?? []} withVatAmount={!netOfVat} />
             </>
           ) : rows.length > 0 ? (
             <CategoryTable rows={rows} total={rowsSum(rows)} />
@@ -1686,19 +1983,23 @@ function DepositDetailDialog({
   );
 }
 
-/** 추가시공비는 정산월 전달 것이다 (11월 정산 → "추가시공비(10월)") */
+/** 추가시공비 라벨 */
 function extraCostLabel(extraCost: SettlementExtraCostDeduction) {
-  return `추가시공비(${Number(extraCost.기준월.slice(5, 7))}월)`;
+  // 예전 정산결과는 정산월 전달 것만 합산했다 (11월 정산 → "추가시공비(10월)")
+  return extraCost.기준월 ? `추가시공비(${Number(extraCost.기준월.slice(5, 7))}월)` : "추가시공비";
 }
 
 const vatOf = (amount: number | null) => (amount === null ? null : withVat(amount));
 
-/** 한샘주문진도정보의 확정 주문별 공급가 */
+/** 한샘주문진도정보의 확정 주문별 공급가. 정산대상(netOfVat 아님)은 부가세 포함, 정산결과는 부가세 제외 금액만 보여준다 */
 function HansemOrders({ hansem, netOfVat }: { hansem: SettlementLine["한샘"]; netOfVat: boolean }) {
   // 세로 합계가 표와 맞도록 주문별 부가세 포함 금액을 더한다
   // 예전에 저장한 정산결과는 현장별 추가시공비가 한샘 금액에 들어 있다
   const grossTotal = hansem["공급가(부가세포함)"] + (hansem.추가시공비 ?? 0);
-  const vatTotal = (key: "공급가(HS)" | "공급가(S1)") => hansem.주문.reduce((acc, o) => acc + withVat(o[key] ?? 0), 0);
+  const amount = (value: number | null) => (netOfVat ? value : vatOf(value));
+  const subtotal = (key: "공급가" | "공급가(HS)" | "공급가(S1)") =>
+    netOfVat ? hansem[key] : hansem.주문.reduce((acc, o) => acc + withVat(o[key] ?? 0), 0);
+  const tax = netOfVat ? "" : "(부가세포함)";
   return (
     <table className="min-w-full text-sm">
       <thead className="bg-zinc-100 text-xs text-zinc-600">
@@ -1707,12 +2008,9 @@ function HansemOrders({ hansem, netOfVat }: { hansem: SettlementLine["한샘"]; 
           <th className={`${TH} text-left`}>주문등록일</th>
           <th className={`${TH} text-left`}>공정</th>
           <th className={`${TH} text-left`}>품목명</th>
-          <th className={`${TH} text-right`}>공급가</th>
-          {!netOfVat && <th className={`${TH} text-right`}>공급가(부가세포함)</th>}
-          <th className={`${TH} text-right`}>공급가(HS)</th>
-          {!netOfVat && <th className={`${TH} text-right`}>공급가(HS)(부가세포함)</th>}
-          <th className={`${TH} text-right`}>공급가(S1)</th>
-          {!netOfVat && <th className={`${TH} text-right`}>공급가(S1)(부가세포함)</th>}
+          <th className={`${TH} text-right`}>공급가{tax}</th>
+          <th className={`${TH} text-right`}>공급가(HS){tax}</th>
+          <th className={`${TH} text-right`}>공급가(S1){tax}</th>
         </tr>
       </thead>
       <tbody>
@@ -1722,42 +2020,60 @@ function HansemOrders({ hansem, netOfVat }: { hansem: SettlementLine["한샘"]; 
             <td className={`${TD} tabular-nums`}>{o.주문등록일}</td>
             <td className={TD}>{o.공정}</td>
             <td className={TD}>{o.품목명}</td>
-            <td className={`${TD} ${NUM}`}><Money value={o.공급가} /></td>
-            {!netOfVat && <td className={`${TD} ${NUM}`}><Money value={vatOf(o.공급가)} /></td>}
-            <td className={`${TD} ${NUM}`}><Money value={o["공급가(HS)"]} /></td>
-            {!netOfVat && <td className={`${TD} ${NUM}`}><Money value={vatOf(o["공급가(HS)"])} /></td>}
-            <td className={`${TD} ${NUM}`}><Money value={o["공급가(S1)"]} /></td>
-            {!netOfVat && <td className={`${TD} ${NUM}`}><Money value={vatOf(o["공급가(S1)"])} /></td>}
+            <td className={`${TD} ${NUM}`}><Money value={amount(o.공급가)} /></td>
+            <td className={`${TD} ${NUM}`}><Money value={amount(o["공급가(HS)"])} /></td>
+            <td className={`${TD} ${NUM}`}><Money value={amount(o["공급가(S1)"])} /></td>
           </tr>
         ))}
       </tbody>
       <tfoot className="bg-zinc-100 font-semibold">
         <tr className="font-medium">
           <td colSpan={4} className="px-3 py-2">공급가 소계</td>
-          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(hansem.공급가)}</td>
-          {!netOfVat && <td className={`px-3 py-2 ${NUM}`}>{formatMoney(hansem["공급가(부가세포함)"])}</td>}
-          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(hansem["공급가(HS)"])}</td>
-          {!netOfVat && <td className={`px-3 py-2 ${NUM}`}>{formatMoney(vatTotal("공급가(HS)"))}</td>}
-          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(hansem["공급가(S1)"])}</td>
-          {!netOfVat && <td className={`px-3 py-2 ${NUM}`}>{formatMoney(vatTotal("공급가(S1)"))}</td>}
+          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(netOfVat ? hansem.공급가 : hansem["공급가(부가세포함)"])}</td>
+          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(subtotal("공급가(HS)"))}</td>
+          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(subtotal("공급가(S1)"))}</td>
         </tr>
         <tr className="font-medium">
-          <td colSpan={netOfVat ? 4 : 5} className="px-3 py-2">AS 및 기타비용</td>
+          <td colSpan={4} className="px-3 py-2">AS 및 기타비용</td>
           <td className={`px-3 py-2 ${NUM}`}>{formatMoney(0)}</td>
-          <td colSpan={netOfVat ? 2 : 4} />
+          <td colSpan={2} />
         </tr>
         <tr>
-          <td colSpan={netOfVat ? 4 : 5} className="px-3 py-2">{netOfVat ? "한샘(부가세제외) 합계" : "한샘(부가세포함) 합계"}</td>
+          <td colSpan={4} className="px-3 py-2">{netOfVat ? "한샘(부가세제외) 합계" : "한샘(부가세포함) 합계"}</td>
           <td className={`px-3 py-2 ${NUM}`}>{formatMoney(netOfVat ? withoutVat(grossTotal) : grossTotal)}</td>
-          <td colSpan={netOfVat ? 2 : 4} />
+          <td colSpan={2} />
         </tr>
       </tfoot>
     </table>
   );
 }
 
-/** 정산월 전달 영업사원의 한샘추가시공비 행 목록 */
-function ExtraCostTable({ rows, total }: { rows: SettlementExtraCost[]; total: number }) {
+/** 한샘 상세 아래의 그 현장 추가시공비 (한샘 금액과 별도로, 정산 요약에서 영업사원 단위로 공제) */
+function HansemExtraCosts({ rows, withVatAmount }: { rows: SettlementExtraCost[]; withVatAmount: boolean }) {
+  return (
+    <div className="mt-4 border-t border-zinc-200">
+      <p className="px-3 py-2 text-xs font-medium text-zinc-700">
+        추가시공비 <span className="font-normal text-zinc-500">(한샘 합계와 별도 · 정산 요약에서 공제)</span>
+      </p>
+      {rows.length > 0 ? (
+        <ExtraCostTable rows={rows} total={rows.reduce((acc, r) => acc + (r.시공비 ?? 0), 0)} withVatAmount={withVatAmount} />
+      ) : (
+        <p className="px-3 pb-4 text-sm text-zinc-500">이 현장의 추가시공비 내역이 없습니다.</p>
+      )}
+    </div>
+  );
+}
+
+/** 한샘추가시공비 행 목록. 시공비는 부가세 제외 금액이고, withVatAmount면 부가세 포함 금액만 보여준다 */
+function ExtraCostTable({
+  rows,
+  total,
+  withVatAmount = false,
+}: {
+  rows: SettlementExtraCost[];
+  total: number;
+  withVatAmount?: boolean;
+}) {
   return (
     <table className="min-w-full text-sm">
       <thead className="bg-zinc-100 text-xs text-zinc-600">
@@ -1772,7 +2088,7 @@ function ExtraCostTable({ rows, total }: { rows: SettlementExtraCost[]; total: n
           <th className={`${TH} text-left`}>시공협력사</th>
           <th className={`${TH} text-left`}>청구처</th>
           <th className={`${TH} text-left`}>확정</th>
-          <th className={`${TH} text-right`}>시공비</th>
+          <th className={`${TH} text-right`}>{withVatAmount ? "시공비(부가세포함)" : "시공비"}</th>
         </tr>
       </thead>
       <tbody>
@@ -1789,15 +2105,21 @@ function ExtraCostTable({ rows, total }: { rows: SettlementExtraCost[]; total: n
             <td className={TD}>{r.청구처}</td>
             <td className={TD}>{r.확정여부}</td>
             <td className={`${TD} ${NUM}`}>
-              {r.시공비 !== null ? formatMoney(r.시공비) : <span className="text-amber-700">{r.시공비원문}</span>}
+              {r.시공비 !== null ? (
+                formatMoney(withVatAmount ? withVat(r.시공비) : r.시공비)
+              ) : (
+                <span className="text-amber-700">{r.시공비원문}</span>
+              )}
             </td>
           </tr>
         ))}
       </tbody>
       <tfoot className="bg-zinc-100 font-semibold">
         <tr>
-          <td colSpan={10} className="px-3 py-2">합계 (부가세포함)</td>
-          <td className={`px-3 py-2 ${NUM}`}>{formatMoney(total)}</td>
+          <td colSpan={10} className="px-3 py-2">{withVatAmount ? "합계 (부가세포함)" : "합계 (부가세제외)"}</td>
+          <td className={`px-3 py-2 ${NUM}`}>
+            {formatMoney(withVatAmount ? rows.reduce((acc, r) => acc + withVat(r.시공비 ?? 0), 0) : total)}
+          </td>
         </tr>
       </tfoot>
     </table>

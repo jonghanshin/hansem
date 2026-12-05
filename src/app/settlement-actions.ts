@@ -3,6 +3,8 @@
 import { refresh } from "next/cache";
 
 import { authorizeAction } from "@/lib/auth";
+import { fetchAuthDirectory } from "@/lib/auth-directory";
+import { RESTRICTED_ROLE } from "@/lib/data-scope";
 import {
   computeSettlement,
   fetchExtraCostDeduction,
@@ -12,7 +14,15 @@ import {
 } from "@/lib/settlement";
 import { xlsxToCells } from "@/lib/excel-cells";
 import { cellsToRows, CSV_MAX_BYTES, csvToRows, decodeCsv, isUploadTable, UPLOAD_TABLES, type UploadTable } from "@/lib/settlement-upload";
-import { summarizeSettlement, type WorkerRates } from "@/lib/settlement-calc";
+import {
+  afterTaxAmount,
+  MANAGER_SETTLEMENT_NAME,
+  summarizeManagerSettlement,
+  summarizeSettlement,
+  type ManagerSettlement,
+  type MonthSettlementAmount,
+  type WorkerRates,
+} from "@/lib/settlement-calc";
 import { formatMoney, toMoney, type ActionResult } from "@/lib/sites";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import {
@@ -216,7 +226,7 @@ function checkIds(ids: number[]): string | null {
 
 /**
  * 관리자 이상 전용: 선택한 현장의 정산결과를 정산정보 테이블에 저장한다. 금액은 서버에서 다시 계산한다.
- * 정산대상금액 = 이익금액 합계 - 공제금 - 추가시공비(정산월 전달, 부가세제외) - 전달 누적이월금. 음수면 그 금액이 이월금·누적이월금, 양수면 정산금(누적이월금 0).
+ * 정산대상금액 = 이익금액 합계 - 공제금 - 추가시공비(영업사원의 한샘추가시공비 전체, 시공비 합계 그대로) - 전달 누적이월금. 음수면 그 금액이 이월금·누적이월금, 양수면 정산금(누적이월금 0).
  * 정산시작월 기준 3개월째 되는 달은 전달 누적이월금을 0으로 리셋한다.
  * 같은 영업사원·정산월 기록이 있으면 새로 넣지 않고 고쳐 쓴다.
  */
@@ -299,13 +309,15 @@ export type SettlementWithCarryIn = SettlementResult & {
   rates: AppliedRates | null;
   /** 예전에 저장·게시한 정산결과에는 없다 (그때는 현장별 한샘 금액에 포함) */
   extraCost?: SettlementExtraCostDeduction | null;
+  /** 실장 정산 내역 (실장 정산을 저장한 기록에만 있다) */
+  실장합계?: ManagerSettlement | null;
 };
 
 export type { SettlementExtraCostDeduction };
 
-/** 정산월 전달(시공시작일 기준)의 그 영업사원 한샘추가시공비 */
+/** 그 영업사원의 한샘추가시공비 전체 (월 구분 없음) */
 function fetchTargetExtraCost(target: SettlementTarget): Promise<SettlementExtraCostDeduction> {
-  return fetchExtraCostDeduction(target.영업사원, previousYearMonth(target.저장월));
+  return fetchExtraCostDeduction(target.영업사원);
 }
 
 function extraCostWarnings(extraCost: SettlementExtraCostDeduction): string[] {
@@ -662,6 +674,192 @@ export async function setSettlementConfirmAction(
     const { error } = await getSupabaseAdmin().from(SETTLEMENT_INFO_TABLE).update({ 확정여부 }).eq("id", found.row.id);
     if (error) return { ok: false, error: `정산정보 ${confirm ? "확정" : "확정취소"} 실패: ${error.message}` };
     return { ok: true, data: toConfirm(found.정산월, { ...found.row, 확정여부 }) };
+  } catch (e) {
+    return { ok: false, error: messageOf(e) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 실장 정산: 정산 화면에서 실장(MANAGER_SETTLEMENT_NAME)과 정산월을 고르면 그 달 모든 RD의 세전 정산금액을 보여주고,
+// 본인 정산금액 + 다른 RD 합계의 1/6을 실장 정산으로 저장·게시·확정한다
+// ---------------------------------------------------------------------------
+
+export type { ManagerSettlement, MonthSettlementAmount };
+
+export type MonthAmounts = {
+  저장월: string;
+  /** 실장을 뺀 RD별 세전 정산금액 */
+  others: MonthSettlementAmount[];
+  /** 실장 본인 세전 정산금액 (저장한 실장 정산이 있으면 그때 입력한 금액) */
+  본인정산금: number;
+  /** 저장한 실장 정산 (없으면 null) */
+  saved: ManagerSettlement | null;
+};
+
+type InfoRow = {
+  id: number;
+  영업사원: string | null;
+  이월금: string | null;
+  누적이월금: string | null;
+  총이익금: string | null;
+  확정여부: string | null;
+  결과: SettlementWithCarryIn | null;
+};
+
+async function loadMonthAmounts(저장월: string, hiddenNames: readonly string[]): Promise<MonthAmounts & { ownRow: InfoRow | null }> {
+  const [directory, { data, error }] = await Promise.all([
+    fetchAuthDirectory(),
+    getSupabaseAdmin()
+      .from(SETTLEMENT_INFO_TABLE)
+      .select("id, 영업사원, 이월금, 누적이월금, 총이익금, 확정여부, 결과")
+      .eq("정산월", 저장월)
+      .order("id", { ascending: false }),
+  ]);
+  if (error) throw new Error(`정산정보 조회 실패: ${error.message}`);
+  const hidden = new Set(hiddenNames);
+  const byName = new Map<string, MonthSettlementAmount>();
+  let ownRow: InfoRow | null = null;
+  // 같은 영업사원·정산월 기록이 여럿이면 가장 최근(id가 큰) 것만 쓴다
+  for (const r of data as unknown as InfoRow[]) {
+    const name = r.영업사원?.trim();
+    if (!name || hidden.has(name) || byName.has(name)) continue;
+    if (name === MANAGER_SETTLEMENT_NAME) ownRow = r;
+    const result = r.결과;
+    const summary = result?.lines?.length
+      ? summarizeSettlement(result.lines, result.carryIn?.금액 ?? 0, result.rates ?? undefined, result.extraCost ?? null)
+      : null;
+    const 이월금 = summary ? summary.carryOver : Math.abs(toMoney(r.이월금) ?? 0);
+    const amount = summary ? summary.settlement : result?.실장합계 ? 0 : null;
+    byName.set(name, {
+      영업사원: name,
+      저장됨: true,
+      // 정산금액이 0 이하이거나 이월금이 있으면 0으로 보여준다
+      세전정산금: 이월금 > 0 ? 0 : amount === null ? null : Math.max(amount, 0),
+      이월금,
+    });
+  }
+  for (const u of directory) {
+    const name = u.이름?.trim();
+    if (u.역할?.trim() !== RESTRICTED_ROLE || !name || hidden.has(name) || byName.has(name)) continue;
+    byName.set(name, { 영업사원: name, 저장됨: false, 세전정산금: 0, 이월금: 0 });
+  }
+  const saved = ownRow?.결과?.실장합계 ?? null;
+  const ownAmount = byName.get(MANAGER_SETTLEMENT_NAME)?.세전정산금 ?? 0;
+  byName.delete(MANAGER_SETTLEMENT_NAME);
+  const others = [...byName.values()].sort((a, b) => a.영업사원.localeCompare(b.영업사원, "ko"));
+  return { 저장월, others, 본인정산금: saved ? saved.본인정산금 : ownAmount, saved, ownRow };
+}
+
+/** 관리자 이상 전용: 정산월(현장정보의 "11월" 형식)의 RD별 세전 정산금액과 저장한 실장 정산 */
+export async function listMonthSettlementAmountsAction(정산월: string): Promise<ActionResult<MonthAmounts>> {
+  const auth = await authorizeAction();
+  if (!auth.ok) return auth;
+  if (!auth.canApprove) return { ok: false, error: "정산 권한이 없습니다" };
+  const 저장월 = settlementYearMonth(String(정산월 ?? ""));
+  if (!저장월) return { ok: false, error: `정산월 '${정산월}'에서 월을 읽을 수 없습니다 (예: 11월)` };
+  try {
+    const { others, 본인정산금, saved } = await loadMonthAmounts(저장월, auth.exclusion.names);
+    return { ok: true, data: { 저장월, others, 본인정산금, saved } };
+  } catch (e) {
+    return { ok: false, error: messageOf(e) };
+  }
+}
+
+/**
+ * 관리자 이상 전용: 실장 정산을 정산정보에 저장한다. 다른 RD 정산금액은 서버에서 다시 읽어 계산한다.
+ * 정산금(세후)은 합계로 계산하고, 결과.실장합계에 계산 내역을 함께 저장한다.
+ * 실장 본인 현장의 정산결과(현장별 내역·이월금)가 있으면 그대로 두고 실장합계만 더한다.
+ */
+export async function saveManagerSettlementAction(정산월: string, 본인정산금: number): Promise<ActionResult<SavedSettlement>> {
+  const auth = await authorizeAction();
+  if (!auth.ok) return auth;
+  if (!auth.canApprove) return { ok: false, error: "정산 권한이 없습니다" };
+  const 저장월 = settlementYearMonth(String(정산월 ?? ""));
+  if (!저장월) return { ok: false, error: `정산월 '${정산월}'에서 월을 읽을 수 없습니다 (예: 11월)` };
+  if (!Number.isSafeInteger(본인정산금)) return { ok: false, error: "본인 정산금액을 숫자로 입력하세요" };
+  try {
+    const { others, ownRow } = await loadMonthAmounts(저장월, auth.exclusion.names);
+    if (ownRow && toConfirm(저장월, { 정산금: null, 확정여부: ownRow.확정여부 }).확정) {
+      return { ok: false, error: `${MANAGER_SETTLEMENT_NAME} ${저장월} 정산은 확정되었습니다. 확정취소 후 다시 저장하세요.` };
+    }
+    const manager = summarizeManagerSettlement(본인정산금, others);
+    const account = await findSettlementAccount(null, MANAGER_SETTLEMENT_NAME);
+    const base: SettlementWithCarryIn = ownRow?.결과?.lines
+      ? ownRow.결과
+      : { lines: [], warnings: [], carryIn: null, rates: null, extraCost: null };
+    const 정산금 = afterTaxAmount(manager.합계);
+    const record = {
+      영업사원: MANAGER_SETTLEMENT_NAME,
+      영업사원ID: account?.영업사원ID?.trim() || null,
+      정산월: 저장월,
+      총이익금: ownRow?.총이익금 ?? formatMoney(0),
+      정산금: formatMoney(정산금),
+      이월금: ownRow?.이월금 ?? formatMoney(0),
+      누적이월금: ownRow?.누적이월금 ?? formatMoney(0),
+      결과: { ...base, 실장합계: manager },
+    };
+    const sb = getSupabaseAdmin();
+    const { error } = ownRow
+      ? await sb.from(SETTLEMENT_INFO_TABLE).update(record).eq("id", ownRow.id)
+      : await sb.from(SETTLEMENT_INFO_TABLE).insert(record);
+    if (error) return { ok: false, error: `정산정보 저장 실패: ${error.message}` };
+    return {
+      ok: true,
+      data: {
+        영업사원: MANAGER_SETTLEMENT_NAME,
+        정산월: 저장월,
+        총이익금: toMoney(record.총이익금) ?? 0,
+        정산금,
+        세전정산금: manager.합계,
+        이월금: toMoney(record.이월금) ?? 0,
+        누적이월금: toMoney(record.누적이월금) ?? 0,
+        이전정산월: base.carryIn?.이전정산월 ?? null,
+        이전누적이월금: base.carryIn?.금액 ?? 0,
+        리셋: base.carryIn?.리셋 ?? false,
+        updated: !!ownRow,
+      },
+    };
+  } catch (e) {
+    return { ok: false, error: messageOf(e) };
+  }
+}
+
+/** 관리자 이상 전용: 저장한 실장 정산을 실장에게 게시한다 (같은 정산월 게시가 있으면 결과와 기간을 고쳐 쓴다) */
+export async function publishManagerSettlementAction(정산월: string, 시작일: string, 종료일: string): Promise<ActionResult<RdPublish>> {
+  const auth = await authorizeAction();
+  if (!auth.ok) return auth;
+  if (!auth.canApprove) return { ok: false, error: "권한이 없습니다" };
+  const label = String(정산월 ?? "").trim();
+  const 저장월 = settlementYearMonth(label);
+  if (!저장월) return { ok: false, error: `정산월 '${정산월}'에서 월을 읽을 수 없습니다 (예: 11월)` };
+  const invalid = periodError(시작일, 종료일);
+  if (invalid) return { ok: false, error: invalid };
+  try {
+    const { ownRow } = await loadMonthAmounts(저장월, auth.exclusion.names);
+    const saved = ownRow?.결과;
+    if (!saved?.실장합계) return { ok: false, error: "실장 정산결과를 먼저 저장하세요" };
+    const account = await findSettlementAccount(null, MANAGER_SETTLEMENT_NAME);
+    const { data, error } = await getSupabaseAdmin()
+      .from(RD_PUBLISH_TABLE)
+      .upsert(
+        {
+          영업사원: MANAGER_SETTLEMENT_NAME,
+          영업사원ID: account?.영업사원ID?.trim() || null,
+          정산월: label,
+          시작일,
+          종료일,
+          게시자: auth.name,
+          수정일시: new Date().toISOString(),
+          현장ids: saved.lines.map((l) => l.id),
+          // 구간별 비율은 RD에게 보이면 안 되므로 저장하지 않는다
+          결과: { ...saved, rates: null },
+        },
+        { onConflict: "영업사원,정산월" },
+      )
+      .select(RD_PUBLISH_COLUMNS)
+      .single();
+    if (error) return { ok: false, error: `RD게시 저장 실패: ${error.message}` };
+    return { ok: true, data: data as unknown as RdPublish };
   } catch (e) {
     return { ok: false, error: messageOf(e) };
   }

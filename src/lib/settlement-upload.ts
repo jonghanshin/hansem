@@ -47,7 +47,7 @@ export const UPLOAD_TABLES = {
       "시공협력기사명", "모바일상태", "구분", "품목/추가시공비명", "수량", "시공비", "비고", "뎁스1", "뎁스2", "청구처", "추가시공비비고",
       "작업내용비고", "상태", "확정여부",
     ],
-    integerColumns: new Set(["오더번호", "대리점코드", "사업구분", "좌석명", "요청번호", "모바일상태", "구분", "수량", "상태"]),
+    integerColumns: new Set(["오더번호", "대리점코드", "사업구분", "좌석명", "요청번호", "구분", "수량", "상태"]),
   },
 } as const satisfies Record<string, TableDefinition>;
 

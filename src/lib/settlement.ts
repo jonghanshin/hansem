@@ -80,18 +80,19 @@ export type SettlementHansem = {
   "공급가(S1)": number;
   /**
    * 예전에 저장·게시한 정산결과 호환용: 그때는 현장별 추가시공비를 한샘 금액에 더했다.
-   * 지금은 계산하지 않고(없음), 영업사원·정산월 단위 추가시공비(SettlementExtraCostDeduction)로 공제한다.
+   * 지금은 계산하지 않고(없음), 영업사원 단위 추가시공비(SettlementExtraCostDeduction)로 공제한다.
    */
   추가시공비?: number;
+  /** 이 현장(현장코드 = 현장번호)의 한샘추가시공비 행: 한샘 상세에 보여주기만 하고 한샘 금액에는 더하지 않는다 */
   추가시공비내역?: SettlementExtraCost[];
   주문: HansemOrderLine[];
 };
 
-/** 정산대상금액에서 빼는 추가시공비: 정산월 전달에 시공시작한 그 영업사원의 모든 한샘추가시공비 */
+/** 정산대상금액에서 빼는 추가시공비: 그 영업사원의 한샘추가시공비 전체 (월 구분 없음) */
 export type SettlementExtraCostDeduction = {
-  /** 합산한 달 ("2026-10") */
-  기준월: string;
-  /** 시공비 합계 (부가세 포함, 숫자로 읽을 수 없는 행은 뺌) */
+  /** 예전 정산결과 호환용: 그때는 정산월 전달 ("2026-10")에 시공시작한 것만 합산했다. 지금은 없음 */
+  기준월?: string;
+  /** 시공비 합계 (원래 부가세 제외 금액, 숫자로 읽을 수 없는 행은 뺌) */
   합계: number;
   내역: SettlementExtraCost[];
 };
@@ -110,24 +111,8 @@ type ExtraCostRecord = {
   시공비: string | null;
 };
 
-/** "2026-10" → "2026-11" */
-function nextYearMonth(yearMonth: string): string {
-  const [y, m] = yearMonth.split("-").map(Number);
-  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, "0")}`;
-}
-
-/** 영업사원의 기준월(시공시작일 기준) 한샘추가시공비 행과 합계 */
-export async function fetchExtraCostDeduction(영업사원: string, 기준월: string): Promise<SettlementExtraCostDeduction> {
-  const { data, error } = await getSupabaseAdmin()
-    .from(HANSEM_EXTRA_COST_TABLE)
-    .select("*")
-    .eq("영업사원", 영업사원)
-    .gte("시공시작일", `${기준월}-01`)
-    .lt("시공시작일", `${nextYearMonth(기준월)}-01`)
-    .order("시공시작일", { ascending: true })
-    .order("현장코드", { ascending: true });
-  if (error) throw new Error(`한샘추가시공비 조회 실패: ${error.message}`);
-  const 내역 = (data as unknown as ExtraCostRecord[]).map((r) => ({
+function toExtraCost(r: ExtraCostRecord): SettlementExtraCost {
+  return {
     현장코드: r.현장코드,
     고객: r.고객,
     요청번호: r.요청번호,
@@ -140,8 +125,37 @@ export async function fetchExtraCostDeduction(영업사원: string, 기준월: s
     확정여부: r.확정여부,
     시공비: toMoney(r.시공비) ?? null,
     시공비원문: r.시공비,
-  }));
-  return { 기준월, 합계: 내역.reduce((acc, r) => acc + (r.시공비 ?? 0), 0), 내역 };
+  };
+}
+
+/** 영업사원의 한샘추가시공비 전체 행과 합계 (시공시작일과 상관없이 테이블에 있는 모든 행) */
+export async function fetchExtraCostDeduction(영업사원: string): Promise<SettlementExtraCostDeduction> {
+  const { data, error } = await getSupabaseAdmin()
+    .from(HANSEM_EXTRA_COST_TABLE)
+    .select("*")
+    .eq("영업사원", 영업사원)
+    .order("시공시작일", { ascending: true })
+    .order("현장코드", { ascending: true });
+  if (error) throw new Error(`한샘추가시공비 조회 실패: ${error.message}`);
+  const 내역 = (data as unknown as ExtraCostRecord[]).map(toExtraCost);
+  return { 합계: 내역.reduce((acc, r) => acc + (r.시공비 ?? 0), 0), 내역 };
+}
+
+/** 현장번호별 한샘추가시공비 행 (한샘 상세 표시용) */
+async function fetchExtraCostsBySite(numbers: string[]): Promise<Map<string, SettlementExtraCost[]>> {
+  const bySite = new Map<string, SettlementExtraCost[]>();
+  if (numbers.length === 0) return bySite;
+  const { data, error } = await getSupabaseAdmin()
+    .from(HANSEM_EXTRA_COST_TABLE)
+    .select("*")
+    .in("현장코드", numbers)
+    .order("시공시작일", { ascending: true });
+  if (error) throw new Error(`한샘추가시공비 조회 실패: ${error.message}`);
+  for (const r of data as unknown as ExtraCostRecord[]) {
+    const no = r.현장코드?.trim() ?? "";
+    bySite.set(no, [...(bySite.get(no) ?? []), toExtraCost(r)]);
+  }
+  return bySite;
 }
 
 export type SettlementResult = { lines: SettlementLine[]; warnings: string[] };
@@ -219,6 +233,8 @@ export async function computeSettlement(ids: number[], scope: DataScope): Promis
     );
   }
 
+  const extraCosts = await fetchExtraCostsBySite(numberList);
+
   const warnings: string[] = [];
   const lines = targets.map((s): SettlementLine => {
     const no = s.현장번호!.trim();
@@ -230,7 +246,10 @@ export async function computeSettlement(ids: number[], scope: DataScope): Promis
     }
     const 입금내역 = rows.filter((d) => d.입출금 === "입금").map(toDetail);
     const 출금내역 = rows.filter((d) => d.입출금 === "출금").map(toDetail);
-    const 한샘 = hansem.get(no) ?? { 공급가: 0, "공급가(부가세포함)": 0, "공급가(HS)": 0, "공급가(S1)": 0, 주문: [] };
+    const 한샘: SettlementHansem = {
+      ...(hansem.get(no) ?? { 공급가: 0, "공급가(부가세포함)": 0, "공급가(HS)": 0, "공급가(S1)": 0, 주문: [] }),
+      추가시공비내역: extraCosts.get(no) ?? [],
+    };
     return {
       id: s.id,
       현장번호: no,

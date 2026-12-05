@@ -26,6 +26,8 @@ async function canAccess(auth: Auth, 영업사원: string, 정산월: string): P
   if (!name || name !== 영업사원) return "권한이 없습니다";
   const publish = await fetchActiveRdPublish({ role: RESTRICTED_ROLE, name });
   if (!publish || publish.정산월 !== 정산월) return "게시 기간이 끝나 의견을 볼 수 없습니다";
+  // 실장 정산은 정산의견을 쓰지 않는다
+  if (publish.결과?.실장합계) return "이 정산에는 의견을 등록할 수 없습니다";
   return null;
 }
 

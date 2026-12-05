@@ -7,7 +7,7 @@ import { canApprove } from "@/lib/data-scope";
 import { fetchActiveRdPublish } from "@/lib/rd-publish";
 import { fetchSettlementCandidates } from "@/lib/settlement";
 import { currentRatesFor } from "@/lib/settlement-account";
-import { summarizeSettlement } from "@/lib/settlement-calc";
+import { summarizeSettlement, type ManagerSettlement } from "@/lib/settlement-calc";
 
 import { RdSettlementView, SettlementView } from "./settlement-view";
 
@@ -32,6 +32,12 @@ function LoadError({ title, message }: { title: string; message: string }) {
   );
 }
 
+/** 실장 본인 화면에는 다른 RD 정보를 보내지 않는다 (정산 합계만 남긴다) */
+function ownOnly(manager: ManagerSettlement | null | undefined): ManagerSettlement | null {
+  if (!manager) return null;
+  return { 본인정산금: 0, 다른RD합계: 0, 비율분모: manager.비율분모, 가산금: 0, 합계: manager.합계, 내역: [] };
+}
+
 async function SettlementLoader() {
   await connection(); // 항상 요청 시점의 최신 데이터를 읽는다
   const session = await requireUser();
@@ -51,7 +57,7 @@ async function SettlementLoader() {
         정산월={publish.정산월}
         시작일={publish.시작일}
         종료일={publish.종료일}
-        result={{ ...publish.결과, rates: null }}
+        result={{ ...publish.결과, rates: null, 실장합계: ownOnly(publish.결과.실장합계) }}
         summary={summary}
         rates={rates ? { upTo5m: rates.upTo5m, upTo10m: rates.upTo10m, over10m: rates.over10m } : null}
       />

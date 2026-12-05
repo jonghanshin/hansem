@@ -44,10 +44,9 @@ export function netOutflowParts(line: SettlementLine) {
   };
 }
 
-/** 이익금액: 계약금(부가세제외) - 부가세 제외 총출금액. 계약금이 없으면 null */
-export function netProfit(line: SettlementLine) {
-  if (line.계약금 === null) return null;
-  return withoutVat(line.계약금) - Object.values(netOutflowParts(line)).reduce((a, b) => a + b, 0);
+/** 이익금액: 총입금액(부가세제외) - 부가세 제외 총출금액 (계약금이 아니라 실제 입금된 금액으로 계산) */
+export function netProfit(line: SettlementLine): number {
+  return withoutVat(line.총입금액) - Object.values(netOutflowParts(line)).reduce((a, b) => a + b, 0);
 }
 
 /** 구간별 근로자 비율(%): 500만원 이하, 500만원 초과 1,000만원 이하, 1,000만원 초과 (권한 테이블의 500이하·1000이하·1000초과) */
@@ -81,7 +80,7 @@ export function workerShareBreakdown(amount: number, rates: WorkerRates = DEFAUL
 export type SettlementSummaryValues = {
   /** 이익금액 합계 */
   profit: number;
-  /** 정산대상금액 = 이익금액 합계 - 공제금 - 추가시공비(부가세제외) - 전달 누적이월금 */
+  /** 정산대상금액 = 이익금액 합계 - 공제금 - 추가시공비 - 전달 누적이월금 */
   target: number;
   /** 정산대상금액이 0 이상일 때의 정산금액(근로자 몫), 아니면 0 */
   settlement: number;
@@ -103,9 +102,9 @@ export function afterTaxAmount(settlement: number, taxRate: number | null = SETT
   return settlement - Math.round((settlement * taxRate) / 100);
 }
 
-/** 정산대상금액에서 빼는 추가시공비: 이익금액과 같이 부가세 제외 금액으로 뺀다 */
+/** 정산대상금액에서 빼는 추가시공비: 한샘추가시공비의 시공비는 원래 부가세 제외 금액이라 합계를 그대로 뺀다 */
 export function extraCostDeduction(extraCost: { 합계: number } | null | undefined) {
-  return extraCost ? withoutVat(extraCost.합계) : 0;
+  return extraCost ? extraCost.합계 : 0;
 }
 
 export function summarizeSettlement(
@@ -124,4 +123,45 @@ export function summarizeSettlement(
     carryOver: target < 0 ? -target : 0,
     afterTax: afterTaxAmount(settlement),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 실장 정산: 본인 정산금액 + 그 달 다른 RD 세전 정산금액 합계의 1/6
+// ---------------------------------------------------------------------------
+
+/** 정산 화면에서 이 영업사원과 정산월을 고르면 그 달 모든 RD의 정산금액으로 실장 정산을 한다 */
+export const MANAGER_SETTLEMENT_NAME = "황민희";
+/** 실장 정산 합계에 더하는 다른 RD 정산금액 합계의 비율 (1/6) */
+export const MANAGER_SHARE_DIVISOR = 6;
+
+/** 정산월 RD별 세전 정산금액 한 행 */
+export type MonthSettlementAmount = {
+  영업사원: string;
+  /** 저장한 정산결과가 없으면 false (금액은 0) */
+  저장됨: boolean;
+  /** 세전 정산금액. 이월금이 있거나 0 이하면 0. 저장한 상세 결과가 없는 예전 기록이면 null */
+  세전정산금: number | null;
+  /** 이월금 (있으면 정산금액은 0) */
+  이월금: number;
+};
+
+/** 실장 정산 내역 (정산정보.결과의 실장합계에 저장한다) */
+export type ManagerSettlement = {
+  /** 본인 정산금액 (세전, 화면에서 입력) */
+  본인정산금: number;
+  /** 다른 RD 세전 정산금액 합계 */
+  다른RD합계: number;
+  비율분모: number;
+  /** 다른 RD 합계 / 비율분모 (원 단위 반올림) */
+  가산금: number;
+  /** 본인 정산금액 + 가산금 (세전) */
+  합계: number;
+  /** 계산에 쓴 다른 RD별 정산금액 */
+  내역: MonthSettlementAmount[];
+};
+
+export function summarizeManagerSettlement(본인정산금: number, others: MonthSettlementAmount[]): ManagerSettlement {
+  const 다른RD합계 = others.reduce((acc, r) => acc + (r.세전정산금 ?? 0), 0);
+  const 가산금 = Math.round(다른RD합계 / MANAGER_SHARE_DIVISOR);
+  return { 본인정산금, 다른RD합계, 비율분모: MANAGER_SHARE_DIVISOR, 가산금, 합계: 본인정산금 + 가산금, 내역: others };
 }
