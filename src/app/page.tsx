@@ -3,6 +3,7 @@ import { Suspense } from "react";
 
 import { AdminMenuCards } from "@/app/admin-menu";
 import { AssignNotice } from "@/app/assign-notice";
+import { ConsultMenuCard } from "@/app/consult-menu-card";
 import { ConsultTodayNotice } from "@/app/consult-today-notice";
 import { MENU } from "@/app/menu";
 import { PendingApprovalsNotice } from "@/app/pending-approvals-notice";
@@ -35,14 +36,24 @@ export default function Home() {
         <ul className="mt-8 grid gap-4 sm:grid-cols-2">
           {MENU.map((m) => (
             <li key={m.href}>
-              <Link
-                href={m.href}
-                className="group flex h-full flex-col rounded-xl border border-zinc-200 bg-white p-6 shadow-sm transition hover:border-blue-500 hover:shadow-md focus-visible:outline-2 focus-visible:outline-blue-600"
-              >
-                <span className="text-lg font-semibold text-zinc-900 group-hover:text-blue-700">{m.label}</span>
-                <span className="mt-2 text-sm text-zinc-500">{m.description}</span>
-                <span className="mt-6 text-sm font-medium text-blue-600">열기 →</span>
-              </Link>
+              {m.href === "/consult" ? (
+                <ConsultMenuCard label={m.label} description={m.description} />
+              ) : (
+                <Link
+                  href={m.href}
+                  className="group flex h-full flex-col rounded-xl border border-zinc-200 bg-white p-6 shadow-sm transition hover:border-blue-500 hover:shadow-md focus-visible:outline-2 focus-visible:outline-blue-600"
+                >
+                  <span className="text-lg font-semibold text-zinc-900 group-hover:text-blue-700">
+                    {m.label}
+                  </span>
+                  <span className="mt-2 text-sm text-zinc-500">
+                    {m.description}
+                  </span>
+                  <span className="mt-6 text-sm font-medium text-blue-600">
+                    열기 →
+                  </span>
+                </Link>
+              )}
             </li>
           ))}
           <Suspense fallback={null}>
