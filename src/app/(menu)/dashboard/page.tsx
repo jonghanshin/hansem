@@ -1,18 +1,20 @@
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
-import { Suspense } from "react";
+import { Fragment, Suspense } from "react";
 
 import { requireUser, resolveScope } from "@/lib/auth";
 import { fetchClosingTotals } from "@/lib/closing-amounts";
 import { isSuperAdmin } from "@/lib/data-scope";
 import type { Deposit } from "@/lib/deposits";
+import { fetchExpectedPayouts } from "@/lib/expected-payouts";
 import { MONEY_GROUP_NOTE, MONEY_GROUPS, summarizeSiteMoney, type MoneyGroupSummary } from "@/lib/site-money";
 import { fetchAllDeposits, fetchSites } from "@/lib/sites-data";
 import { formatMoney, type Site } from "@/lib/sites";
 
-import { BALANCE_ROW_COUNT } from "./balance-config";
+import { BALANCE_ROW_COUNT, DEFAULT_EXPECTED_RATE } from "./balance-config";
 import { BalanceRows } from "./balance-rows";
 import { ClosingUploadButton } from "./closing-upload-button";
+import { ExpectedPayoutRow, type ExpectedPayoutCell } from "./expected-payout-row";
 
 /** 출금을 마감금액 합계로 표시하는 항목 */
 const HANSEM_LABEL = "한샘";
@@ -39,8 +41,8 @@ async function DashboardLoader() {
   if (!isSuperAdmin(session)) redirect("/"); // 슈퍼관리자만 볼 수 있다 (주소를 직접 입력해도 막음)
   // 슈퍼관리자 전용 화면: 전체 데이터 (열외 계정 데이터는 열외가 아닌 사용자에게 빼고)
   const all = { ...(await resolveScope(session)), salesName: null, hidePrivateSites: false };
-  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all), fetchClosingTotals()]).then(
-    ([sites, deposits, closing]) => ({ ok: true as const, sites, deposits, closing }),
+  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all), fetchClosingTotals(), fetchExpectedPayouts()]).then(
+    ([sites, deposits, closing, payouts]) => ({ ok: true as const, sites, deposits, closing, payouts }),
     (e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }),
   );
   if (!result.ok) {
@@ -64,12 +66,17 @@ async function DashboardLoader() {
   }
   const rows = active.map((site) => {
     const no = site.현장번호?.trim() ?? "";
-    const groups = summarizeSiteMoney(site, byNumber.get(no) ?? []);
     // 한샘 출금 = 마감금액 테이블의 현장번호별 합계 (마감금액입력으로 올린 값)
-    return {
-      site,
-      groups: groups.map((g) => (g.label === HANSEM_LABEL ? { ...g, paidOut: result.closing.get(no) ?? 0 } : g)),
-    };
+    const groups = summarizeSiteMoney(site, byNumber.get(no) ?? []).map((g) =>
+      g.label === HANSEM_LABEL ? { ...g, paidOut: result.closing.get(no) ?? 0 } : g,
+    );
+    // 출금예정금액 = 계약금 × 0.85 − 출금 (직접 고친 값이 있으면 그 값)
+    const payouts = groups.map((g) => ({
+      label: g.label,
+      auto: Math.round(((g.planned ?? 0) * DEFAULT_EXPECTED_RATE) / 100) - g.paidOut,
+      saved: result.payouts.get(site.id, g.label),
+    }));
+    return { site, groups, payouts };
   });
   const total: MoneyGroupSummary[] = MONEY_GROUPS.map((g, i) => ({
     label: g.label,
@@ -78,17 +85,19 @@ async function DashboardLoader() {
     paidOut: rows.reduce((acc, r) => acc + r.groups[i].paidOut, 0),
   }));
 
-  // 마지막 줄(미입금 + 통장잔고 − (예상공사비 − 출금))용 합계: 해당 항목의 계약금이 없는 현장은 빼고 더한다
+  // 마지막 줄(미입금 + 통장잔고 − 출금예정금액 합계)용 합계: 해당 항목의 계약금이 없는 현장은 빼고 더한다.
+  // 단, 출금예정금액을 직접 고친 현장은 계약금이 없어도 출금예정금액에 더한다
   const contracted = (g: MoneyGroupSummary) => (g.planned ?? 0) > 0;
   const balanceBase = MONEY_GROUPS.map((_, i) => {
-    const groups = rows.map((r) => r.groups[i]).filter(contracted);
     return {
-      unpaid: groups.reduce((acc, g) => acc + (g.planned ?? 0) - g.paidIn, 0),
-      paidOut: groups.reduce((acc, g) => acc + g.paidOut, 0),
+      unpaid: rows.map((r) => r.groups[i]).filter(contracted).reduce((acc, g) => acc + (g.planned ?? 0) - g.paidIn, 0),
+      payout: rows
+        .filter((r) => contracted(r.groups[i]) || r.payouts[i].saved !== null)
+        .reduce((acc, { payouts }) => acc + (payouts[i].saved ?? payouts[i].auto), 0),
     };
   });
 
-  return <DashboardTable rows={rows} total={total} balanceBase={balanceBase} />;
+  return <DashboardTable rows={rows} total={total} balanceBase={balanceBase} payoutsMissing={result.payouts.missingTable} />;
 }
 
 type Measure = { key: string; label: string; className: string; value: (g: MoneyGroupSummary) => number | null };
@@ -105,18 +114,20 @@ function DashboardTable({
   rows,
   total,
   balanceBase,
+  payoutsMissing,
 }: {
-  rows: { site: Site; groups: MoneyGroupSummary[] }[];
+  rows: { site: Site; groups: MoneyGroupSummary[]; payouts: ExpectedPayoutCell[] }[];
   total: MoneyGroupSummary[];
-  /** 항목별 계약금이 있는 현장만 더한 미입금·출금 (마지막 줄 계산용) */
-  balanceBase: { unpaid: number; paidOut: number }[];
+  /** 항목별 미입금·출금예정금액 합계 (마지막 줄 계산용) */
+  balanceBase: { unpaid: number; payout: number }[];
+  /** 출금예정금액 테이블이 없어 수정한 값을 저장할 수 없음 */
+  payoutsMissing: boolean;
 }) {
-  // 합산 아래 예상공사비·통장잔고·계산 줄 (화면에서 입력)
+  // 합산 아래 통장잔고(화면에서 입력)·계산 줄
   const balanceColumns = total.map((g, i) => ({
     label: g.label,
-    planned: g.planned ?? 0,
     unpaid: balanceBase[i].unpaid,
-    paidOut: balanceBase[i].paidOut,
+    payout: balanceBase[i].payout,
   }));
   return (
     <>
@@ -125,8 +136,13 @@ function DashboardTable({
           대시보드 <span className="ml-1 text-sm font-normal text-zinc-500">진행 중인 현장 {rows.length}건</span>
         </h1>
         <p className="text-xs text-zinc-500">
-          완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE} · 한샘 출금 = 마감금액(금액) 합계
+          완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE} · 한샘 출금 = 마감금액(금액) 합계 · 출금예정금액 = 계약금 × 0.85 − 출금 (수정 가능)
         </p>
+        {payoutsMissing && (
+          <p className="text-xs text-red-600">
+            출금예정금액을 수정하려면 doc/출금예정금액.sql을 Supabase SQL Editor에서 먼저 실행해 주세요.
+          </p>
+        )}
         <ClosingUploadButton />
       </header>
 
@@ -152,19 +168,22 @@ function DashboardTable({
                 </td>
               </tr>
             )}
-            {rows.map(({ site, groups }) => (
-              <MatrixRows
-                key={site.id}
-                head={
-                  <>
-                    <span className="block font-medium text-zinc-900">{site.고객명 || "(고객명 없음)"}</span>
-                    <span className="block text-xs text-zinc-500 tabular-nums">
-                      {[site.현장번호, site.영업사원].filter(Boolean).join(" · ")}
-                    </span>
-                  </>
-                }
-                groups={groups}
-              />
+            {rows.map(({ site, groups, payouts }) => (
+              <Fragment key={site.id}>
+                <MatrixRows
+                  head={
+                    <>
+                      <span className="block font-medium text-zinc-900">{site.고객명 || "(고객명 없음)"}</span>
+                      <span className="block text-xs text-zinc-500 tabular-nums">
+                        {[site.현장번호, site.영업사원].filter(Boolean).join(" · ")}
+                      </span>
+                    </>
+                  }
+                  groups={groups}
+                  extraRows={1}
+                />
+                <ExpectedPayoutRow siteId={site.id} siteName={site.고객명 || site.현장번호 || "현장"} cells={payouts} />
+              </Fragment>
             ))}
           </tbody>
           <tfoot className="sticky bottom-0 bg-zinc-100 font-semibold shadow-[inset_0_2px_0] shadow-zinc-300">
@@ -177,7 +196,7 @@ function DashboardTable({
   );
 }
 
-/** 한 현장의 계약금·입금·출금·미입금 4행 (합산은 예상공사비까지 5행) */
+/** 한 현장의 계약금·입금·출금·미입금 4행 (현장은 출금예정금액, 합산은 통장잔고 등이 아래에 이어진다) */
 function MatrixRows({
   head,
   groups,
