@@ -4,12 +4,14 @@ import { useState } from "react";
 
 import { formatMoney, toMoney } from "@/lib/sites";
 
+import { usePayoutEdits } from "./payout-edits";
+
 export type BalanceColumn = {
   label: string;
   /** 미입금 합계 (이 항목의 계약금이 있는 현장만) */
   unpaid: number;
-  /** 현장별 출금예정금액 합계 (계약금도 없고 직접 고친 금액도 없는 현장은 제외) */
-  payout: number;
+  /** 현장별 출금예정금액 계산값 (계약금이 없는 현장은 화면에서 고쳤을 때만 더한다) */
+  payouts: { siteId: number; contracted: boolean; auto: number }[];
 };
 
 const INPUT =
@@ -22,12 +24,19 @@ const INPUT =
  */
 export function BalanceRows({ columns }: { columns: BalanceColumn[] }) {
   const [balances, setBalances] = useState<Record<string, string>>({});
+  const edits = usePayoutEdits();
+  const payout = columns.map((c) =>
+    c.payouts.reduce((acc, p) => {
+      const edited = edits.get(p.siteId, c.label);
+      return edited !== null ? acc + edited : p.contracted ? acc + p.auto : acc;
+    }, 0),
+  );
 
   const balance = columns.map((c) => {
     const n = toMoney(balances[c.label] ?? "");
     return n === undefined ? null : (n ?? 0); // 숫자가 아니면 계산하지 않음(null), 빈 칸은 0
   });
-  const net = columns.map((c, i) => (balance[i] === null ? null : c.unpaid + balance[i]! - c.payout));
+  const net = columns.map((c, i) => (balance[i] === null ? null : c.unpaid + balance[i]! - payout[i]));
   const sum = (xs: (number | null)[]) => (xs.some((x) => x === null) ? null : xs.reduce<number>((a, x) => a + x!, 0));
 
   return (

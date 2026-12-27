@@ -30,7 +30,7 @@ import {
   validateEarnings,
   type PayslipInput,
 } from "@/lib/payroll-shared";
-import { summarizeSettlement, type SettlementSummaryValues, type WorkerRates } from "@/lib/settlement-calc";
+import { ownManagerSettlement, summarizeSettlement, type SettlementSummaryValues, type WorkerRates } from "@/lib/settlement-calc";
 import type { ActionResult } from "@/lib/sites";
 
 // 급여 기준정보·명세서 저장. 관리자 이상(CEO·관리자·슈퍼관리자)만 할 수 있다.
@@ -185,7 +185,8 @@ export async function getBonusDetailAction(month: string, userId: number | null)
         영업사원: row.영업사원 || person.이름,
         정산월: row.정산월,
         정산금: row.정산금,
-        result: saved ? { ...saved, rates: null } : null,
+        // 본인 정산화면(RD 화면)과 같게: 실장 정산은 다른 RD 정보를 빼고 본인 금액만 넘긴다
+        result: saved ? { ...saved, rates: null, 실장합계: ownManagerSettlement(saved.실장합계) } : null,
         summary,
         rates,
       },

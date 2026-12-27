@@ -776,7 +776,7 @@ export async function saveManagerSettlementAction(정산월: string, 본인정�
   if (!auth.canApprove) return { ok: false, error: "정산 권한이 없습니다" };
   const 저장월 = settlementYearMonth(String(정산월 ?? ""));
   if (!저장월) return { ok: false, error: `정산월 '${정산월}'에서 월을 읽을 수 없습니다 (예: 11월)` };
-  if (!Number.isSafeInteger(본인정산금)) return { ok: false, error: "본인 정산금액을 숫자로 입력하세요" };
+  if (!Number.isSafeInteger(본인정산금)) return { ok: false, error: "홈씨씨 정산금액을 숫자로 입력하세요" };
   try {
     const { others, ownRow } = await loadMonthAmounts(저장월, auth.exclusion.names);
     if (ownRow && toConfirm(저장월, { 정산금: null, 확정여부: ownRow.확정여부 }).확정) {

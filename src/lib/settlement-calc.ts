@@ -86,15 +86,15 @@ export type SettlementSummaryValues = {
   settlement: number;
   /** 정산대상금액이 음수일 때의 이월금액(양수, 새 누적이월금), 아니면 0 */
   carryOver: number;
-  /** 세후 정산금액 (정산금액 - 세금). 세율이 정해지기 전(SETTLEMENT_TAX_RATE = null)에는 0. 정산정보.정산금에 저장한다 */
+  /** 세후 정산금액 (정산금액 - 세금). 세율이 null이면 0. 정산정보.정산금에 저장한다 */
   afterTax: number;
 };
 
 /**
- * 정산금액에 매기는 세율 (%). 아직 정해지지 않아 null이고, 그동안 세후 정산금액은 0으로 표시·저장한다.
+ * 정산금액에 매기는 세율 (%). 아직 정해지지 않아 임시로 0%로 가정한다 (세후 정산금액 = 정산금액).
  * 세율이 정해지면 이 값만 바꾸면 화면·저장·급여명세서 성과급이 모두 그 세율로 계산된다 (예: 3.3).
  */
-export const SETTLEMENT_TAX_RATE: number | null = null;
+export const SETTLEMENT_TAX_RATE: number | null = 0;
 
 /** 세후 정산금액 = 정산금액 - 원 단위 반올림한 세금 (세율이 없으면 0) */
 export function afterTaxAmount(settlement: number, taxRate: number | null = SETTLEMENT_TAX_RATE): number {
@@ -159,6 +159,12 @@ export type ManagerSettlement = {
   /** 계산에 쓴 다른 RD별 정산금액 */
   내역: MonthSettlementAmount[];
 };
+
+/** 실장 본인 화면(RD 정산화면·급여명세서 성과급 상세)에는 홈씨씨 정산금액과 정산 합계만 남긴다 (다른 RD 정보는 뺀다) */
+export function ownManagerSettlement(manager: ManagerSettlement | null | undefined): ManagerSettlement | null {
+  if (!manager) return null;
+  return { 본인정산금: manager.본인정산금, 다른RD합계: 0, 비율분모: manager.비율분모, 가산금: 0, 합계: manager.합계, 내역: [] };
+}
 
 export function summarizeManagerSettlement(본인정산금: number, others: MonthSettlementAmount[]): ManagerSettlement {
   const 다른RD합계 = others.reduce((acc, r) => acc + (r.세전정산금 ?? 0), 0);

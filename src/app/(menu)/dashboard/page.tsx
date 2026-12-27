@@ -6,7 +6,6 @@ import { requireUser, resolveScope } from "@/lib/auth";
 import { fetchClosingTotals } from "@/lib/closing-amounts";
 import { isSuperAdmin } from "@/lib/data-scope";
 import type { Deposit } from "@/lib/deposits";
-import { fetchExpectedPayouts } from "@/lib/expected-payouts";
 import { MONEY_GROUP_NOTE, MONEY_GROUPS, summarizeSiteMoney, type MoneyGroupSummary } from "@/lib/site-money";
 import { fetchAllDeposits, fetchSites } from "@/lib/sites-data";
 import { formatMoney, type Site } from "@/lib/sites";
@@ -15,6 +14,7 @@ import { BALANCE_ROW_COUNT, DEFAULT_EXPECTED_RATE } from "./balance-config";
 import { BalanceRows } from "./balance-rows";
 import { ClosingUploadButton } from "./closing-upload-button";
 import { ExpectedPayoutRow, type ExpectedPayoutCell } from "./expected-payout-row";
+import { PayoutEditsProvider } from "./payout-edits";
 
 /** 출금을 마감금액 합계로 표시하는 항목 */
 const HANSEM_LABEL = "한샘";
@@ -41,8 +41,8 @@ async function DashboardLoader() {
   if (!isSuperAdmin(session)) redirect("/"); // 슈퍼관리자만 볼 수 있다 (주소를 직접 입력해도 막음)
   // 슈퍼관리자 전용 화면: 전체 데이터 (열외 계정 데이터는 열외가 아닌 사용자에게 빼고)
   const all = { ...(await resolveScope(session)), salesName: null, hidePrivateSites: false };
-  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all), fetchClosingTotals(), fetchExpectedPayouts()]).then(
-    ([sites, deposits, closing, payouts]) => ({ ok: true as const, sites, deposits, closing, payouts }),
+  const result = await Promise.all([fetchSites(all), fetchAllDeposits(all), fetchClosingTotals()]).then(
+    ([sites, deposits, closing]) => ({ ok: true as const, sites, deposits, closing }),
     (e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }),
   );
   if (!result.ok) {
@@ -70,11 +70,10 @@ async function DashboardLoader() {
     const groups = summarizeSiteMoney(site, byNumber.get(no) ?? []).map((g) =>
       g.label === HANSEM_LABEL ? { ...g, paidOut: result.closing.get(no) ?? 0 } : g,
     );
-    // 출금예정금액 = 계약금 × 0.85 − 출금 (직접 고친 값이 있으면 그 값)
+    // 출금예정금액 = 계약금 × 0.85 − 출금 (들어올 때마다 다시 계산, 화면에서 고친 값은 저장하지 않는다)
     const payouts = groups.map((g) => ({
       label: g.label,
       auto: Math.round(((g.planned ?? 0) * DEFAULT_EXPECTED_RATE) / 100) - g.paidOut,
-      saved: result.payouts.get(site.id, g.label),
     }));
     return { site, groups, payouts };
   });
@@ -86,18 +85,14 @@ async function DashboardLoader() {
   }));
 
   // 마지막 줄(미입금 + 통장잔고 − 출금예정금액 합계)용 합계: 해당 항목의 계약금이 없는 현장은 빼고 더한다.
-  // 단, 출금예정금액을 직접 고친 현장은 계약금이 없어도 출금예정금액에 더한다
+  // 출금예정금액은 화면에서 고칠 수 있어 BalanceRows가 현장별 값으로 더한다 (고친 현장은 계약금이 없어도 더한다)
   const contracted = (g: MoneyGroupSummary) => (g.planned ?? 0) > 0;
-  const balanceBase = MONEY_GROUPS.map((_, i) => {
-    return {
-      unpaid: rows.map((r) => r.groups[i]).filter(contracted).reduce((acc, g) => acc + (g.planned ?? 0) - g.paidIn, 0),
-      payout: rows
-        .filter((r) => contracted(r.groups[i]) || r.payouts[i].saved !== null)
-        .reduce((acc, { payouts }) => acc + (payouts[i].saved ?? payouts[i].auto), 0),
-    };
-  });
+  const balanceBase = MONEY_GROUPS.map((_, i) => ({
+    unpaid: rows.map((r) => r.groups[i]).filter(contracted).reduce((acc, g) => acc + (g.planned ?? 0) - g.paidIn, 0),
+    payouts: rows.map((r) => ({ siteId: r.site.id, contracted: contracted(r.groups[i]), auto: r.payouts[i].auto })),
+  }));
 
-  return <DashboardTable rows={rows} total={total} balanceBase={balanceBase} payoutsMissing={result.payouts.missingTable} />;
+  return <DashboardTable rows={rows} total={total} balanceBase={balanceBase} />;
 }
 
 type Measure = { key: string; label: string; className: string; value: (g: MoneyGroupSummary) => number | null };
@@ -114,20 +109,17 @@ function DashboardTable({
   rows,
   total,
   balanceBase,
-  payoutsMissing,
 }: {
   rows: { site: Site; groups: MoneyGroupSummary[]; payouts: ExpectedPayoutCell[] }[];
   total: MoneyGroupSummary[];
-  /** 항목별 미입금·출금예정금액 합계 (마지막 줄 계산용) */
-  balanceBase: { unpaid: number; payout: number }[];
-  /** 출금예정금액 테이블이 없어 수정한 값을 저장할 수 없음 */
-  payoutsMissing: boolean;
+  /** 항목별 미입금 합계와 현장별 출금예정금액 (마지막 줄 계산용) */
+  balanceBase: { unpaid: number; payouts: { siteId: number; contracted: boolean; auto: number }[] }[];
 }) {
   // 합산 아래 통장잔고(화면에서 입력)·계산 줄
   const balanceColumns = total.map((g, i) => ({
     label: g.label,
     unpaid: balanceBase[i].unpaid,
-    payout: balanceBase[i].payout,
+    payouts: balanceBase[i].payouts,
   }));
   return (
     <>
@@ -136,61 +128,58 @@ function DashboardTable({
           대시보드 <span className="ml-1 text-sm font-normal text-zinc-500">진행 중인 현장 {rows.length}건</span>
         </h1>
         <p className="text-xs text-zinc-500">
-          완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE} · 한샘 출금 = 마감금액(금액) 합계 · 출금예정금액 = 계약금 × 0.85 − 출금 (수정 가능)
+          완료일이 없는 현장 기준 · {MONEY_GROUP_NOTE} · 한샘 출금 = 마감금액(금액) 합계 · 출금예정금액 = 계약금 × 0.85 − 출금 (화면에서 고친 금액은 저장하지 않음)
         </p>
-        {payoutsMissing && (
-          <p className="text-xs text-red-600">
-            출금예정금액을 수정하려면 doc/출금예정금액.sql을 Supabase SQL Editor에서 먼저 실행해 주세요.
-          </p>
-        )}
         <ClosingUploadButton />
       </header>
 
       <div className="flex-1 overflow-auto bg-white lg:min-h-0">
-        <table className="w-full min-w-[40rem] text-sm">
-          <thead className="sticky top-0 z-10 bg-zinc-50 text-xs text-zinc-600 shadow-[inset_0_-1px_0] shadow-zinc-200">
-            <tr>
-              <th scope="col" className="px-3 py-2.5 text-left font-medium">현장</th>
-              <th scope="col" className="px-3 py-2.5 text-left font-medium">구분</th>
-              {MONEY_GROUPS.map((g) => (
-                <th key={g.label} scope="col" className="px-3 py-2.5 text-right font-medium">
-                  {g.label}
-                </th>
-              ))}
-              <th scope="col" className="px-3 py-2.5 text-right font-medium">합계</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 && (
+        <PayoutEditsProvider>
+          <table className="w-full min-w-[40rem] text-sm">
+            <thead className="sticky top-0 z-10 bg-zinc-50 text-xs text-zinc-600 shadow-[inset_0_-1px_0] shadow-zinc-200">
               <tr>
-                <td colSpan={6} className="px-6 py-16 text-center text-zinc-500">
-                  진행 중인 현장이 없습니다.
-                </td>
+                <th scope="col" className="px-3 py-2.5 text-left font-medium">현장</th>
+                <th scope="col" className="px-3 py-2.5 text-left font-medium">구분</th>
+                {MONEY_GROUPS.map((g) => (
+                  <th key={g.label} scope="col" className="px-3 py-2.5 text-right font-medium">
+                    {g.label}
+                  </th>
+                ))}
+                <th scope="col" className="px-3 py-2.5 text-right font-medium">합계</th>
               </tr>
-            )}
-            {rows.map(({ site, groups, payouts }) => (
-              <Fragment key={site.id}>
-                <MatrixRows
-                  head={
-                    <>
-                      <span className="block font-medium text-zinc-900">{site.고객명 || "(고객명 없음)"}</span>
-                      <span className="block text-xs text-zinc-500 tabular-nums">
-                        {[site.현장번호, site.영업사원].filter(Boolean).join(" · ")}
-                      </span>
-                    </>
-                  }
-                  groups={groups}
-                  extraRows={1}
-                />
-                <ExpectedPayoutRow siteId={site.id} siteName={site.고객명 || site.현장번호 || "현장"} cells={payouts} />
-              </Fragment>
-            ))}
-          </tbody>
-          <tfoot className="sticky bottom-0 bg-zinc-100 font-semibold shadow-[inset_0_2px_0] shadow-zinc-300">
-            <MatrixRows head={<span className="text-zinc-900">합산</span>} groups={total} extraRows={BALANCE_ROW_COUNT} />
-            <BalanceRows columns={balanceColumns} />
-          </tfoot>
-        </table>
+            </thead>
+            <tbody>
+              {rows.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-6 py-16 text-center text-zinc-500">
+                    진행 중인 현장이 없습니다.
+                  </td>
+                </tr>
+              )}
+              {rows.map(({ site, groups, payouts }) => (
+                <Fragment key={site.id}>
+                  <MatrixRows
+                    head={
+                      <>
+                        <span className="block font-medium text-zinc-900">{site.고객명 || "(고객명 없음)"}</span>
+                        <span className="block text-xs text-zinc-500 tabular-nums">
+                          {[site.현장번호, site.영업사원].filter(Boolean).join(" · ")}
+                        </span>
+                      </>
+                    }
+                    groups={groups}
+                    extraRows={1}
+                  />
+                  <ExpectedPayoutRow siteId={site.id} siteName={site.고객명 || site.현장번호 || "현장"} cells={payouts} />
+                </Fragment>
+              ))}
+            </tbody>
+            <tfoot className="sticky bottom-0 bg-zinc-100 font-semibold shadow-[inset_0_2px_0] shadow-zinc-300">
+              <MatrixRows head={<span className="text-zinc-900">합산</span>} groups={total} extraRows={BALANCE_ROW_COUNT} />
+              <BalanceRows columns={balanceColumns} />
+            </tfoot>
+          </table>
+        </PayoutEditsProvider>
       </div>
     </>
   );

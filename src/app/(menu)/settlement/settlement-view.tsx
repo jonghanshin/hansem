@@ -58,7 +58,7 @@ import { formatMoney, toMoney, withoutVat, withVat, type ActionResult } from "@/
 import { OpinionThread } from "./opinion-thread";
 import { SettlementUploadDialog } from "./settlement-upload-dialog";
 
-/** 세후 정산금액 설명 (세율이 정해지기 전에는 세후 금액이 0) */
+/** 세후 정산금액 설명 (세율 미정 기간에는 0%로 가정) */
 const TAX_NOTE = `세후${SETTLEMENT_TAX_RATE === null ? ", 세율 미정" : ` · 세율 ${SETTLEMENT_TAX_RATE}%`}`;
 
 /** 상세 팝업 대상: 총입금액 또는 총출금액의 한 묶음 */
@@ -770,20 +770,57 @@ function SettlementResultSections({
   );
 }
 
-/** RD가 보는 정산 화면: 관리자가 정산결과 저장 후 게시한 정산결과를 게시 기간 동안 그대로 보여준다 */
-/** 급여명세서 성과급 상세: 저장 당시 정산결과를 보기만 한다 (저장·RD게시·의견 없음) */
+/**
+ * 본인 정산 내용: RD 정산화면과 급여명세서 성과급 상세가 같이 쓴다 (보기만, 저장·RD게시·의견 없음).
+ * 실장 정산이면 본인 금액(홈씨씨 정산금액·세전·세후)과 본인 현장만, 아니면 정산대상·정산결과·정산금액
+ */
 export function SettlementDetailSections({
   result,
   summary,
   rates,
 }: {
+  /** 실장합계는 ownManagerSettlement로 다른 RD 정보를 뺀 것 */
   result: SettlementWithCarryIn;
   summary: SettlementSummaryValues | null;
   rates: WorkerRates | null;
 }) {
-  return <SettlementResultSections result={result} readOnly fixedSummary={summary} rdRates={rates} />;
+  if (!result.실장합계) return <SettlementResultSections result={result} readOnly fixedSummary={summary} rdRates={rates} />;
+  return (
+    <>
+      {/* 실장 정산에는 다른 RD 정보를 표시하지 않는다. */}
+      <section aria-labelledby="manager-own-amount" className="rounded-lg border border-zinc-200 bg-white p-4">
+        <h2 id="manager-own-amount" className="sr-only">
+          정산금액
+        </h2>
+        <dl className="space-y-1 text-sm">
+          <div className="flex justify-between gap-6">
+            <dt className="text-zinc-900">
+              홈씨씨 정산금액 <span className="text-xs font-normal text-zinc-500">(세전)</span>
+            </dt>
+            <dd className="tabular-nums text-blue-700">{formatMoney(result.실장합계.본인정산금)}</dd>
+          </div>
+          <div className="flex justify-between gap-6">
+            <dt className="text-zinc-900">
+              정산금액 <span className="text-xs font-normal text-zinc-500">(세전)</span>
+            </dt>
+            <dd className="tabular-nums text-blue-700">{formatMoney(result.실장합계.합계)}</dd>
+          </div>
+          <div className="flex justify-between gap-6 font-semibold">
+            <dt className="text-zinc-900">
+              정산금액 <span className="text-xs font-normal text-zinc-500">({TAX_NOTE})</span>
+            </dt>
+            <dd className="tabular-nums text-blue-700">{formatMoney(afterTaxAmount(result.실장합계.합계))}</dd>
+          </div>
+        </dl>
+      </section>
+      {result.lines.length > 0 && (
+        <SettlementResultSections result={{ ...result, 실장합계: null }} readOnly fixedSummary={summary} rdRates={rates} />
+      )}
+    </>
+  );
 }
 
+/** RD가 보는 정산 화면: 관리자가 정산결과 저장 후 게시한 정산결과를 게시 기간 동안 그대로 보여준다 */
 export function RdSettlementView({
   영업사원,
   정산월,
@@ -818,38 +855,9 @@ export function RdSettlementView({
           게시 기간 {시작일} ~ {종료일}
         </p>
       </header>
-      {result.실장합계 ? (
-        <>
-          {/* 실장 정산: 다른 RD 정보와 정산의견 없이 본인 정산금액만 보여준다 */}
-          <section aria-labelledby="manager-own-amount" className="rounded-lg border border-zinc-200 bg-white p-4">
-            <h2 id="manager-own-amount" className="sr-only">
-              정산금액
-            </h2>
-            <dl className="space-y-1 text-sm">
-              <div className="flex justify-between gap-6">
-                <dt className="text-zinc-900">
-                  정산금액 <span className="text-xs font-normal text-zinc-500">(세전)</span>
-                </dt>
-                <dd className="tabular-nums text-blue-700">{formatMoney(result.실장합계.합계)}</dd>
-              </div>
-              <div className="flex justify-between gap-6 font-semibold">
-                <dt className="text-zinc-900">
-                  정산금액 <span className="text-xs font-normal text-zinc-500">({TAX_NOTE})</span>
-                </dt>
-                <dd className="tabular-nums text-blue-700">{formatMoney(afterTaxAmount(result.실장합계.합계))}</dd>
-              </div>
-            </dl>
-          </section>
-          {result.lines.length > 0 && (
-            <SettlementResultSections result={{ ...result, 실장합계: null }} readOnly fixedSummary={summary} rdRates={rates} />
-          )}
-        </>
-      ) : (
-        <>
-          <SettlementResultSections result={result} readOnly fixedSummary={summary} rdRates={rates} />
-          <OpinionThread 영업사원={영업사원} 정산월={정산월} role="rd" />
-        </>
-      )}
+      <SettlementDetailSections result={result} summary={summary} rates={rates} />
+      {/* 실장 정산에는 정산의견을 표시하지 않는다. */}
+      {!result.실장합계 && <OpinionThread 영업사원={영업사원} 정산월={정산월} role="rd" />}
     </div>
   );
 }
@@ -1133,14 +1141,14 @@ function ManagerSettlementTable({
             <td className={`${TD} text-xs text-zinc-500`}>원 단위 반올림</td>
           </tr>
           <tr>
-            <td className={TD}>{MANAGER_SETTLEMENT_NAME} 본인 정산금액</td>
+            <td className={TD}>홈씨씨 정산금액</td>
             <td className={`${TD} ${NUM}`}>{ownCell ?? <Money value={manager.본인정산금} />}</td>
             <td className={`${TD} text-xs text-zinc-500`}>{ownNote}</td>
           </tr>
           <tr className="bg-blue-50 font-semibold text-blue-900">
             <td className={TD}>{MANAGER_SETTLEMENT_NAME} 실장 정산 합계 (세전)</td>
             <td className={`${TD} ${NUM}`}><Money value={manager.합계} /></td>
-            <td className={`${TD} text-xs font-normal`}>본인 정산금액 + 다른 RD 합계의 1/{manager.비율분모}</td>
+            <td className={`${TD} text-xs font-normal`}>홈씨씨 정산금액 + 다른 RD 합계의 1/{manager.비율분모}</td>
           </tr>
           <tr className="bg-blue-50 font-semibold text-blue-900">
             <td className={TD}>{MANAGER_SETTLEMENT_NAME} 실장 정산금액 ({TAX_NOTE})</td>
@@ -1227,7 +1235,7 @@ function MonthSettlementAmounts({ month }: { month: string }) {
                 value={ownInput ?? formatMoney(baseOwn)}
                 onChange={(e) => setOwnInput(e.target.value)}
                 onBlur={() => typedOwn !== null && setOwnInput(formatMoney(typedOwn))}
-                aria-label={`${MANAGER_SETTLEMENT_NAME} 본인 정산금액`}
+                aria-label="홈씨씨 정산금액"
                 className="w-36 rounded border border-zinc-300 px-2 py-1 text-right tabular-nums focus:border-blue-500 focus:outline-none"
               />
             }
